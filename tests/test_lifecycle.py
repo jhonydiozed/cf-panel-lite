@@ -216,6 +216,22 @@ class TestLifecycle(unittest.TestCase):
         with patch.dict("os.environ",{"CF_LITE_BIND":"0.0.0.0:9000","CF_LITE_ALLOWED_CLIENTS":""}):
             self.assertFalse(web.client_allowed({"REMOTE_ADDR":"192.0.2.10"}))
 
+    def test_public_direct_requires_login(self):
+        web.set_password(self.c,"long-test-password-123")
+        with patch.dict("os.environ",{"CF_LITE_BIND":"0.0.0.0:9000","CF_LITE_ALLOWED_CLIENTS":"","CF_LITE_PUBLIC_ACCESS":"1"}):
+            for ip in ("192.0.2.10","203.0.113.42"):
+                self.assertTrue(web.client_allowed({"REMOTE_ADDR":ip}))
+                started=[]
+                result=web.application({"REMOTE_ADDR":ip,"PATH_INFO":"/","REQUEST_METHOD":"GET"},
+                                       lambda status,headers:started.append(status))
+                self.assertEqual(started,["200 OK"])
+                self.assertIn("Entrar",b"".join(result).decode())
+            started=[]
+            result=web.application({"REMOTE_ADDR":"203.0.113.42","PATH_INFO":"/","REQUEST_METHOD":"POST",
+                "CONTENT_LENGTH":"12","wsgi.input":io.BytesIO(b"action=force")},
+                lambda status,headers:started.append(status))
+            self.assertEqual(started,["403 Forbidden"])
+
     def test_web_login_csrf_and_settings(self):
         self.lb(2,minutes=0)
         web.set_password(self.c,"long-test-password-123")

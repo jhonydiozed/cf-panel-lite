@@ -1,4 +1,4 @@
-# CF Panel Lite 0.1.1
+# CF Panel Lite 0.1.2
 
 Painel leve e independente para gerenciar DNS de load balancers autorizados no Cloudflare e XUIOne. **Não importa nem substitui automaticamente o CF Panel anterior.**
 
@@ -42,15 +42,15 @@ Acesse **http://127.0.0.1:9000** enquanto o túnel estiver aberto. O servidor we
 
 ### Acesso direto IP:9000 (sem usar o proxy existente)
 
-Se deseja acesso por HTTP em uma rede confiável/VPN, substitua o último comando de instalação por:
+Para permitir acesso ao painel por qualquer IP, substitua o último comando de instalação por:
 
 ```bash
 bash install.sh --direct
 ```
 
-O instalador solicita o IP de origem do **cliente**, não o IP da VPS, ou CIDR da rede autorizada. Alternativamente: `bash install.sh --direct --allow-from IP_DO_CLIENTE`. O endereço HTTP será `http://IP_DA_VPS:9000`. A lista de IPs é validada pela aplicação usando a conexão real, não cabeçalhos de proxy. Não substitui TLS nem regras de firewall. HTTP direto não deve ser utilizado em redes públicas ou não confiáveis, pois não criptografa as credenciais.
+O endereço HTTP será `http://IP_DA_VPS:9000`. Não há solicitação de IP autorizado: qualquer cliente poderá abrir a página de login, mas somente uma sessão autenticada terá acesso ao painel. Se desejar restrição opcional, use `bash install.sh --direct --allow-from IP_DO_CLIENTE`. A lista opcional usa o endereço real da conexão, não cabeçalhos de proxy. HTTP não criptografa credenciais; prefira HTTPS para instalações públicas.
 
-A porta pode ser alterada com `--port 9001`, por exemplo. As portas 80, 443 e 8080 são proibidas pelo instalador; qualquer porta ocupada é recusada antes de instalar pacotes. O instalador não modifica Nginx, PHP, MariaDB, UFW ou iptables. Se o firewall existente bloquear a porta, permita somente o IP/rede autorizados conforme sua política atual.
+A porta pode ser alterada com `--port 9001`, por exemplo. As portas 80, 443 e 8080 são proibidas pelo instalador; qualquer porta ocupada é recusada antes de instalar pacotes. O instalador não modifica Nginx, PHP, MariaDB, UFW ou iptables. Se o firewall existente bloquear a porta, revise a regra da porta 9000 conforme sua política atual.
 
 A configuração permanece em `/etc/cf-panel-lite.env`; o update não sobrescreve esse arquivo. Instalações anteriores sem configuração de bind explícita continuam em 127.0.0.1:8095 e não mudam de porta ao atualizar.
 

@@ -241,7 +241,10 @@ def client_allowed(env):
     """Only trust the actual socket peer, never client-supplied proxy headers."""
     setting=os.environ.get("CF_LITE_ALLOWED_CLIENTS","").strip()
     if not setting:
-        # Fail closed if a non-loopback bind is manually configured without a list.
+        # Explicit direct/public mode permits any peer; login and CSRF still apply.
+        if os.environ.get("CF_LITE_PUBLIC_ACCESS")=="1":
+            return True
+        # Otherwise fail closed for an accidentally configured external bind.
         bind=os.environ.get("CF_LITE_BIND","127.0.0.1:8095")
         return bind.startswith("127.0.0.1:")
     try:

@@ -4,16 +4,17 @@ cd "$(dirname "$0")"
 
 port=9000
 direct=0
+public=0
 allowed=""
 usage() {
     cat <<'HELP'
 CF Panel Lite — instalador isolado (Ubuntu 22.04/24.04)
   bash install.sh                       # acesso privado em 127.0.0.1:9000
-  bash install.sh --direct              # acesso direto IP:9000; solicita IP autorizado
+  bash install.sh --direct              # acesso direto IP:9000; qualquer IP
   bash install.sh --direct --allow-from IP_DO_CLIENTE
   bash install.sh --port 9001           # porta alternativa livre
---allow-from aceita IP ou CIDR, ou uma lista separada por vírgulas.
-Acesso HTTP direto deve ficar em rede confiável/VPN. Não altera firewall nem Nginx.
+--allow-from é opcional; aceita IP ou CIDR, ou uma lista separada por vírgulas.
+HTTP não usa criptografia. Não altera firewall nem Nginx.
 HELP
 }
 while (($#)); do
@@ -49,13 +50,13 @@ fi
 host=127.0.0.1
 if ((direct)); then
     host=0.0.0.0
-    echo "Acesso direto HTTP: utilize apenas rede confiável/VPN. HTTP não criptografa senha nem tokens."
+    echo "Acesso direto HTTP. O login continua obrigatório."
     if [[ -z "$allowed" ]]; then
-        read -r -p "IP ou rede CIDR autorizada a acessar o painel (não o IP da VPS): " allowed
-    fi
-    [[ -n "$allowed" ]] || { echo "Acesso direto exige IP autorizado."; exit 1; }
-    # Validate and canonicalize. Disallow unrestricted Internet allowlists.
-    allowed=$(/usr/bin/python3 - "$allowed" <<'PY'
+        public=1
+        echo "Acesso disponível para qualquer IP."
+    else
+        # Optional allowlist; unrestricted access is explicit via --direct.
+        allowed=$(/usr/bin/python3 - "$allowed" <<'PY'
 import ipaddress
 import sys
 try:
@@ -67,12 +68,13 @@ except ValueError:
     sys.exit("Lista de IPs/CIDRs inválida. Use um IP específico ou rede confiável.")
 PY
 )
+    fi
 elif [[ -n "$allowed" ]]; then
     echo "--allow-from requer --direct."; exit 1
 fi
 config=$(mktemp)
 trap 'rm -f "$config"' EXIT
-printf 'CF_LITE_BIND=%s:%s\nCF_LITE_ALLOWED_CLIENTS=%s\nCF_LITE_SECURE_COOKIE=0\n' "$host" "$port" "$allowed" > "$config"
+printf 'CF_LITE_BIND=%s:%s\nCF_LITE_ALLOWED_CLIENTS=%s\nCF_LITE_PUBLIC_ACCESS=%s\nCF_LITE_SECURE_COOKIE=0\n' "$host" "$port" "$allowed" "$public" > "$config"
 # Never silently overwrite a manually configured endpoint, including HTTPS.
 if [[ -f /etc/cf-panel-lite.env ]] && ! cmp -s "$config" /etc/cf-panel-lite.env; then
     echo "Já existe /etc/cf-panel-lite.env com outra configuração. Preserve/revise o arquivo antes de reinstalar."
@@ -110,8 +112,12 @@ fi
 systemctl enable --now cf-panel-lite-worker.timer
 if ((direct)); then
     echo "CF Panel Lite disponível em http://IP_DA_VPS:$port"
-    echo "Clientes autorizados: $allowed"
-    echo "Se o firewall bloquear, autorize somente a rede/IP desejado nessa porta. Nenhuma regra foi alterada."
+    if ((public)); then
+        echo "Acesso permitido a qualquer IP; autenticação obrigatória."
+    else
+        echo "Clientes autorizados: $allowed"
+    fi
+    echo "Se o firewall bloquear, revise a regra dessa porta. Nenhuma regra foi alterada."
 else
     echo "CF Panel Lite disponível em http://127.0.0.1:$port"
     echo "No seu computador: ssh -N -L $port:127.0.0.1:$port root@IP_DA_VPS"
