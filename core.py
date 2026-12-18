@@ -16,6 +16,7 @@ from pathlib import Path
 DATA = Path(os.environ.get("CF_LITE_DATA", "/var/lib/cf-panel-lite"))
 BATCH = 100
 LIMIT = 750  # conservative shared request budget per 300 seconds
+ZONE_REFRESH = 300  # revalidate accessible zones every five minutes
 ZONE_ID = re.compile(r"^[0-9a-f]{32}$")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
@@ -417,19 +418,45 @@ def request_check(c,aid,services=("cloudflare","xui")):
             ON CONFLICT(account,service) DO UPDATE SET status='pending',message='Aguardando worker',
             retry_at=0,request_id=request_id+1""",(aid,service))
 
-def sync_cloudflare(c,a,cf):
+def sync_cloudflare(c,a,cf,request_id=None):
+    # Only a complete provider snapshot can replace the existing catalogue.
     zones=[z for z in cf.zones() if z.get("status")=="active" and ZONE_ID.fullmatch(z["id"])]
-    # Save the actual zone list even if one of the DNS-read capability checks fails.
+    accessible=[]
+    denied=0
+    for z in zones:
+        try:
+            cf.check_dns(z["id"])
+        except CFError as exc:
+            # Zone metadata visibility does not necessarily imply DNS access.
+            if exc.status not in (403,404): raise
+            denied+=1
+            continue
+        accessible.append(z)
     with transaction(c):
+        if request_id is not None:
+            current=c.execute("SELECT request_id FROM connection_checks WHERE account=? AND service='cloudflare'",(a["id"],)).fetchone()
+            if not current or current["request_id"]!=request_id:
+                return "Sincronização substituída por solicitação mais recente."
         c.execute("UPDATE zones SET available=0 WHERE account=?",(a["id"],))
-        for z in zones:
+        for z in accessible:
             c.execute("""INSERT INTO zones(account,id,name,available) VALUES(?,?,?,1)
                 ON CONFLICT(account,id) DO UPDATE SET name=excluded.name,available=1""",
                 (a["id"],z["id"],z["name"].lower()))
-    for z in zones:
-        cf.check_dns(z["id"])
-    if not zones: return "Token aceito; nenhuma zona ativa acessível. Revise o escopo."
-    return f"API e leitura DNS OK · {len(zones)} zonas ativas. Escrita confirmada ao criar DNS."
+        # Keep historical zone IDs/names only when referenced by an existing
+        # generation or an explicit LB selection. They are never eligible DNS.
+        referenced={r["zone"] for r in c.execute("""SELECT DISTINCT r.zone FROM records r
+            JOIN generations g ON g.id=r.generation WHERE g.account=?""",(a["id"],))}
+        for lb in c.execute("SELECT selected FROM lbs WHERE account=?",(a["id"],)):
+            referenced.update(json.loads(lb["selected"]))
+        obsolete=c.execute("SELECT id FROM zones WHERE account=? AND available=0",(a["id"],)).fetchall()
+        c.executemany("DELETE FROM zones WHERE account=? AND id=?",
+                      [(a["id"],z["id"]) for z in obsolete if z["id"] not in referenced])
+    if denied and not accessible:
+        raise RuntimeError("Nenhuma zona com acesso DNS; confira o escopo e as permissões do token.")
+    if not accessible: return "Token aceito; nenhuma zona ativa acessível. Revise o escopo."
+    result=f"API e leitura DNS OK · {len(accessible)} zonas ativas. Escrita confirmada ao criar DNS."
+    if denied: result+=f" {denied} zona(s) sem acesso DNS ignoradas."
+    return result
 
 def save_inventory(c,aid,sid,domains):
     if domains is not None:
@@ -494,11 +521,14 @@ def run_checks(c,a,cf_factory,xui_factory):
         c.execute("""INSERT OR IGNORE INTO connection_checks(account,service,status,message)
                   VALUES(?,?,'pending','Aguardando validação inicial')""",(aid,service))
     for check in c.execute("SELECT * FROM connection_checks WHERE account=? ORDER BY service",(aid,)).fetchall():
-        if check["status"]=="ok" or check["retry_at"]>now(): continue
         service=check["service"]
+        if check["retry_at"]>now(): continue
+        if check["status"]=="ok" and (service!="cloudflare" or
+            (check["checked_at"] is not None and now()-check["checked_at"]<ZONE_REFRESH)):
+            continue
         try:
             if service=="cloudflare":
-                message=sync_cloudflare(c,a,cf_factory(c,a))
+                message=sync_cloudflare(c,a,cf_factory(c,a),check["request_id"])
             else:
                 message=sync_xui(c,a,xui_factory(a))
             status="ok";retry=0
@@ -531,7 +561,11 @@ def cleanup(c,a,cf,xui):
     rows=c.execute("""SELECT r.* FROM records r JOIN generations g ON g.id=r.generation
         WHERE g.account=? AND g.state='grace' AND g.retire_at<=? AND r.gone=0
         ORDER BY g.retire_at,r.id""",(a["id"],now())).fetchall()
-    for zone,records in group(rows).items():
+    available={r["id"] for r in c.execute("SELECT id FROM zones WHERE account=? AND available=1",(a["id"],))}
+    # Preserve the entire retiring generation if one of its zones is no
+    # longer accessible, so XUI is not left with partially deleted DNS.
+    blocked={r["generation"] for r in rows if r["zone"] not in available}
+    for zone,records in group([r for r in rows if r["generation"] not in blocked]).items():
         delete_zone(c,cf,zone,records)
     # Once all DNS for a generation are confirmed gone, one XUI transaction
     # per LB (combining all due generations). Existing unrelated domains survive.
@@ -567,8 +601,15 @@ def rotate(c,a,cf,xui):
         WHERE g.account=? AND g.state='building' AND l.available=1 AND
         (l.minutes>0 OR EXISTS(SELECT 1 FROM manual_requests m WHERE m.account=l.account AND m.sid=l.sid)) ORDER BY r.id""",
         (a["id"],)).fetchall()
-    # All LBs share batch calls grouped by Cloudflare zone.
-    for zone,records in group(rows).items():
+    # Never publish or continue a partially built generation outside the
+    # current scope. Keep its journal for recovery if access is restored.
+    available={r["id"] for r in c.execute("SELECT id FROM zones WHERE account=? AND available=1",(a["id"],))}
+    blocked={r["generation"] for r in rows if r["zone"] not in available}
+    for gid in blocked:
+        c.execute("""UPDATE lbs SET error='Geração em preparação contém domínio fora do token; restaure o acesso para reconciliar.'
+            WHERE account=? AND sid=(SELECT sid FROM generations WHERE id=?)""",(a["id"],gid))
+    # All eligible LBs share batch calls grouped by Cloudflare zone.
+    for zone,records in group([r for r in rows if r["generation"] not in blocked]).items():
         create_zone(c,cf,zone,records)
     gens=c.execute("""SELECT g.*,l.minutes,l.grace AS current_grace FROM generations g
         JOIN lbs l ON l.account=g.account AND l.sid=g.sid
@@ -577,6 +618,7 @@ def rotate(c,a,cf,xui):
         AND NOT EXISTS(SELECT 1 FROM records r WHERE r.generation=g.id AND r.remote_id IS NULL)
         ORDER BY g.sid""",(a["id"],)).fetchall()
     for g in gens:
+        if g["id"] in blocked: continue
         names=[r["name"] for r in c.execute("SELECT name FROM records WHERE generation=?",(g["id"],))]
         if not names: raise RuntimeError("Geração vazia; publicação bloqueada")
         domains=xui.apply(g["sid"],add=names)

@@ -18,6 +18,7 @@ class FakeCF:
         self.lose=False
         self.block=False
         self.fail_check=False
+        self.denied=set()
         self.zone_list=[{"id":f"{i+100:032x}","name":f"zone{i}.example.com","status":"active"} for i in range(5)]
 
     def zones(self):
@@ -25,7 +26,7 @@ class FakeCF:
         return self.zone_list
 
     def check_dns(self,zone):
-        if self.fail_check: raise core.CFError(403,[10000])
+        if self.fail_check or zone in self.denied: raise core.CFError(403,[10000])
 
     def inventory(self,zone):
         return list(self.data.setdefault(zone,{}).values())
@@ -259,6 +260,93 @@ class TestLifecycle(unittest.TestCase):
             self.cycle()
         statuses={r["service"]:r["status"] for r in self.c.execute("SELECT * FROM connection_checks")}
         self.assertEqual(statuses,{"cloudflare":"waiting","xui":"ok"})
+
+    def test_removed_zones_hidden_and_catalogue_pruned(self):
+        self.lb(2,minutes=0)
+        for i in range(5,205):
+            self.c.execute("INSERT INTO zones(account,id,name) VALUES(1,?,?)",(f"{i+100:032x}",f"removed{i}.example.com"))
+        core.request_check(self.c,1,("cloudflare",))
+        self.cycle()
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM zones").fetchone()[0],5)
+        html=web.dashboard(self.c,web.ticket(self.c))
+        self.assertIn("5 domínios disponíveis",html)
+        self.assertNotIn("removed5.example.com",html)
+        self.assertEqual(html.count('name="zone"'),5)
+        self.assertEqual(self.remote_count(),0)
+
+    def test_periodic_sync_removes_zone_without_manual_request(self):
+        self.lb(2,minutes=0)
+        self.cycle()
+        self.cf.zone_list=self.cf.zone_list[:2]
+        self.clock+=core.ZONE_REFRESH-1
+        self.cycle()
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM zones WHERE available=1").fetchone()[0],5)
+        self.clock+=1
+        self.cycle()
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM zones WHERE available=1").fetchone()[0],2)
+        self.assertEqual(self.remote_count(),0)
+
+    def test_zones_visible_but_dns_access_denied(self):
+        self.lb(2,minutes=0)
+        self.cf.denied={z["id"] for z in self.cf.zone_list[2:]}
+        self.cycle()
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM zones WHERE available=1").fetchone()[0],2)
+        self.assertIn("3 zona(s) sem acesso DNS",self.c.execute("SELECT message FROM connection_checks WHERE service='cloudflare'").fetchone()[0])
+        web.post(self.c,{"action":["force"],"account":["1"],"sid":["2"]})
+        self.cycle()
+        self.assertEqual(self.counts("active"),4)
+        self.assertEqual(set(z for z,_ in self.cf.calls),{z["id"] for z in self.cf.zone_list[:2]})
+
+    def test_revoked_zone_preserves_old_records_and_explicit_selection(self):
+        removed=self.cf.zone_list[-1]["id"]
+        self.lb(2,minutes=0,selected=[removed])
+        self.lb(3,minutes=0)
+        web.post(self.c,{"action":["all"],"account":["1"]})
+        self.cycle()
+        self.assertEqual(self.counts("active"),12)
+        self.cf.zone_list=self.cf.zone_list[:-1]
+        core.request_check(self.c,1,("cloudflare",))
+        self.cycle()
+        self.assertEqual(self.c.execute("SELECT available FROM zones WHERE id=?",(removed,)).fetchone()[0],0)
+        html=web.dashboard(self.c,web.ticket(self.c))
+        self.assertNotIn(f'name="zone" value="{removed}"',html)
+        self.assertIn("seleção(ões) indisponível",html)
+        with self.assertRaises(ValueError): web.post(self.c,{"action":["force"],"account":["1"],"sid":["2"]})
+        web.post(self.c,{"action":["force"],"account":["1"],"sid":["3"]})
+        self.cycle()
+        self.clock+=1800
+        self.cycle()
+        self.assertEqual(len(self.cf.data[removed]),4)
+        self.assertEqual(self.counts("active"),10)
+        self.assertEqual(self.counts("grace"),10)
+        self.assertNotIn(removed,{z for z,ops in self.cf.calls if "deletes" in ops})
+
+    def test_partial_sync_does_not_replace_catalogue(self):
+        self.lb(2,minutes=0)
+        self.cf.zone_list=self.cf.zone_list[:3]
+        with patch.object(self.cf,"check_dns",side_effect=core.Deferred("wait")):
+            self.cycle()
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM zones WHERE available=1").fetchone()[0],5)
+        html=web.dashboard(self.c,web.ticket(self.c))
+        self.assertIn("lista anterior oculta",html)
+        self.assertNotIn('name="zone"',html)
+        self.assertEqual(self.remote_count(),0)
+
+    def test_building_generation_outside_scope_not_published(self):
+        self.lb(2,minutes=0)
+        web.post(self.c,{"action":["force"],"account":["1"],"sid":["2"]})
+        self.cf.lose=True
+        self.cycle()
+        self.assertEqual(self.counts("building"),10)
+        self.cf.zone_list=self.cf.zone_list[:-1]
+        core.request_check(self.c,1,("cloudflare",))
+        self.clock+=61
+        self.cycle()
+        self.assertEqual(self.counts("active"),0)
+        self.assertEqual(self.counts("building"),10)
+        self.assertEqual(len(self.cf.calls),1)
+        self.assertEqual(self.xui.calls,[])
+        self.assertIn("fora do token",self.c.execute("SELECT error FROM lbs").fetchone()[0])
 
     def test_manual_create_rotate_retire_while_paused(self):
         self.lb(2,minutes=0)

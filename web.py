@@ -154,15 +154,18 @@ def ids(c,f):
     if not lb or sid<=lb["main_id"]: raise ValueError("LB inválido ou Main Server protegido")
     return aid,sid,lb
 
-def update_lb(c,f):
+def update_lb(c,f,preserve_selection=False):
     aid,sid,lb=ids(c,f)
     minutes=number(f,"minutes",0,60)
     if 0<minutes<5: raise ValueError("Rotação: 0 ou 5–60 minutos")
     qty=number(f,"quantity",1,20)
     grace=number(f,"grace",30,1440)
     selected=sorted(set(f.get("zone",[])))
-    valid={z["id"] for z in c.execute("SELECT id FROM zones WHERE account=?",(aid,))}
-    if not set(selected)<=valid: raise ValueError("Seleção de domínios inválida")
+    valid={z["id"] for z in c.execute("SELECT id FROM zones WHERE account=? AND available=1",(aid,))}
+    if not preserve_selection:
+        if c.execute("SELECT 1 FROM connection_checks WHERE account=? AND service='cloudflare' AND status='ok'",(aid,)).fetchone() is None:
+            raise ValueError("Sincronize os domínios da Cloudflare antes de alterar a seleção.")
+        if not set(selected)<=valid: raise ValueError("Seleção contém domínio fora do token; sincronize e selecione novamente.")
     if not lb["available"] and minutes: raise ValueError("LB indisponível")
     changed=(qty!=lb["quantity"] or selected!=json.loads(lb["selected"]) or minutes!=lb["minutes"])
     due=0 if changed else lb["due"]
@@ -230,7 +233,7 @@ def post(c,f):
         grace=number(f,"grace",30,1440)
         with core.transaction(c):
             for lb in c.execute("SELECT sid,selected FROM lbs WHERE account=? AND available=1",(aid,)).fetchall():
-                update_lb(c,{"account":[str(aid)],"sid":[str(lb["sid"])],"minutes":[str(minutes)],"quantity":[str(qty)],"grace":[str(grace)],"zone":json.loads(lb["selected"])})
+                update_lb(c,{"account":[str(aid)],"sid":[str(lb["sid"])],"minutes":[str(minutes)],"quantity":[str(qty)],"grace":[str(grace)],"zone":json.loads(lb["selected"])},preserve_selection=True)
         return "Configuração aplicada a todos os LBs disponíveis (seleção individual preservada)."
     raise ValueError("Ação inválida")
 
@@ -267,13 +270,14 @@ def dashboard(c,session,msg="",query=None):
     for a in accounts:
         aid=a["id"]
         aidfield=hidden("account",aid)
-        zones=c.execute("SELECT * FROM zones WHERE account=? ORDER BY name",(aid,)).fetchall()
+        checks={r["service"]:r for r in c.execute("SELECT * FROM connection_checks WHERE account=?",(aid,))}
+        cf_ok=bool(checks.get("cloudflare") and checks["cloudflare"]["status"]=="ok")
+        zones=c.execute("SELECT * FROM zones WHERE account=? AND available=1 ORDER BY name",(aid,)).fetchall() if cf_ok else []
         lbs=c.execute("SELECT * FROM lbs WHERE account=? ORDER BY sid",(aid,)).fetchall()
         zone_names={z["id"]:z["name"] for z in zones}
-        out.append(f'<section class="panel"><div class="row"><div><h2>{esc(a["name"])}</h2><p>{len(lbs)} LBs · {sum(z["available"] for z in zones)} domínios disponíveis</p></div><div class="tabs">')
+        out.append(f'<section class="panel"><div class="row"><div><h2>{esc(a["name"])}</h2><p>{len(lbs)} LBs · {len(zones)} domínios disponíveis</p></div><div class="tabs">')
         out.append(form(token,"sync",aidfield,"Testar ambas / sincronizar","inline"))
         out.append('</div></div>')
-        checks={r["service"]:r for r in c.execute("SELECT * FROM connection_checks WHERE account=?",(aid,))}
         out.append('<div class="grid">')
         for service,title,act in (("cloudflare","Cloudflare API","test_cf"),("xui","XUIOne / MySQL","test_xui")):
             check=checks.get(service)
@@ -288,7 +292,8 @@ def dashboard(c,session,msg="",query=None):
         out.append('</div>')
         ready=all(checks.get(k) and checks[k]["status"]=="ok" for k in ("cloudflare","xui"))
         if a["error"]: out.append('<p class="error">Operação: '+esc(a["error"])+'</p>')
-        out.append('<h3>Domínios do token</h3><p>'+esc(", ".join(z["name"] for z in zones if z["available"]) or "Nenhum domínio sincronizado")+'</p>')
+        out.append('<div class="row"><h3>Domínios do token</h3>'+form(token,"test_cf",aidfield,"Sincronizar domínios agora","inline")+'</div>')
+        out.append('<p>'+esc(", ".join(z["name"] for z in zones) or ("Nenhum domínio acessível" if cf_ok else "Aguardando validação do token; lista anterior oculta."))+'</p><small>Atualização automática a cada 5 minutos, respeitando o limite da API.</small>')
         edit=[input_field("name","Nome",value=a["name"],attrs="required"),input_field("token","Novo token (opcional)","password",attrs="autocomplete=off"),
               input_field("host","Host XUI",value=a["host"],attrs="required"),input_field("port","Porta","number",a["port"],"required min=1 max=65535"),
               input_field("dbname","Banco XUI",value=a["dbname"],attrs="required"),input_field("dbuser","Usuário MySQL",value=a["dbuser"],attrs="required"),
@@ -298,7 +303,7 @@ def dashboard(c,session,msg="",query=None):
         if not lbs: out.append('<p class="warn">Nenhum LB consultado. Confira o status do XUIOne e o ID do Main.</p>')
         if lbs:
             out.append('<div class="row"><h3>Gerenciamento de CDNs</h3><div class="tabs">')
-            if ready:
+            if ready and zones:
                 out.append(form(token,"create_missing",aidfield,"Criar DNS faltantes","inline"))
                 out.append(form(token,"all",aidfield,"Rotacionar todos os LBs","inline"))
             out.append('</div></div>')
@@ -312,25 +317,31 @@ def dashboard(c,session,msg="",query=None):
             sels=json.loads(lb["selected"])
             active=c.execute("""SELECT COUNT(*) FROM records r JOIN generations g ON g.id=r.generation
               WHERE g.account=? AND g.sid=? AND g.state='active'""",(aid,sid)).fetchone()[0]
-            try: desired=len(core.selected_zones(c,lb))*lb["quantity"]
+            try: desired=len(core.selected_zones(c,lb))*lb["quantity"] if cf_ok else "—"
             except ValueError: desired="—"
-            domains=', '.join(zone_names.get(z,z) for z in sels) if sels else "Todos do token"
+            missing=set(sels)-set(zone_names)
+            domains=', '.join(zone_names[z] for z in sels if z in zone_names) if sels else "Todos do token"
+            if sels and missing: domains+=(f" · {len(missing)} seleção(ões) indisponível(is); revise" if cf_ok else " (aguardando sincronização)")
             out.append(f'<tr><td><b>{esc(lb["name"])}</b> <small>#{sid}</small><br><span class="mono">{esc(lb["ip"])}</span>'+(' <span class="warn">Indisponível</span>' if not lb["available"] else '')+'</td>')
             out.append(f'<td>{esc(domains)}</td><td>{active} / {desired}</td><td>{str(lb["minutes"])+" min" if lb["minutes"] else "Pausada"}</td><td>{stamp(lb["due"]) if lb["minutes"] else "—"}</td><td>')
             manual=c.execute("SELECT 1 FROM manual_requests WHERE account=? AND sid=?",(aid,sid)).fetchone()
             building=c.execute("SELECT 1 FROM generations WHERE account=? AND sid=? AND state='building'",(aid,sid)).fetchone()
             if manual or building: out.append('<span class="pill warn">Na fila / preparando</span>')
-            if ready and lb["available"]:
+            if ready and zones and not missing and lb["available"]:
                 out.append(form(token,"force",aidfield+hidden("sid",sid),"Rotacionar DNS" if active else "Criar DNS","inline"))
             if active and not building:
                 out.append('<details><summary>Excluir DNS</summary>'+form(token,"retire",aidfield+hidden("sid",sid)+'<label><input type="checkbox" name="confirm" value="yes" required>Excluir após carência e pausar LB</label>',"Confirmar exclusão","danger")+'</details>')
             if lb["error"]: out.append('<p class="error">'+esc(lb["error"])+'</p>')
             out.append('</td></tr><tr><td colspan="6"><details><summary>Configurar LB '+str(sid)+' · ver DNS do XUIOne</summary>')
             fields=aidfield+hidden("sid",sid)+'<div class="grid">'+input_field("minutes","Rotação (0 ou 5–60 min)","number",lb["minutes"],"required min=0 max=60")+input_field("quantity","Subdomínios por domínio","number",lb["quantity"],"required min=1 max=20")+input_field("grace","Carência (min)","number",lb["grace"],"required min=30 max=1440")+'</div><p>Selecione os domínios deste LB. Sem seleção: todos os domínios ativos do token.</p>'
-            for z in zones:
-                check="checked" if z["id"] in sels else ""
-                fields+=f'<label class="zone"><input type="checkbox" name="zone" value="{esc(z["id"])}" {check}>{esc(z["name"])}{"" if z["available"] else " (indisponível)"}</label>'
-            out.append(form(token,"save_lb",fields,"Salvar LB"))
+            if cf_ok:
+                if missing: fields+='<p class="warn">Domínios anteriormente selecionados foram removidos do token. Revise a seleção antes de salvar; vazio significa todos os domínios atuais.</p>'
+                for z in zones:
+                    check="checked" if z["id"] in sels else ""
+                    fields+=f'<label class="zone"><input type="checkbox" name="zone" value="{esc(z["id"])}" {check}>{esc(z["name"])}</label>'
+                out.append(form(token,"save_lb",fields,"Salvar LB"))
+            else:
+                out.append('<p class="warn">Sincronize a Cloudflare antes de editar os domínios deste LB.</p>')
             inv=c.execute("SELECT * FROM lb_inventory WHERE account=? AND sid=?",(aid,sid)).fetchone()
             if inv:
                 out.append(f'<h3>Domínios lidos do XUIOne ({stamp(inv["checked_at"])})</h3><p class="mono">'+esc(", ".join(json.loads(inv["domains"])) or "Nenhum domínio cadastrado")+'</p><small>Inclui domínios externos, que o Lite não excluirá.</small>')

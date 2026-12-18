@@ -1,17 +1,18 @@
-# CF Panel Lite 0.2.0
+# CF Panel Lite 0.2.1
 
 Painel leve e independente para gerenciar DNS de load balancers autorizados no Cloudflare e XUIOne. **Não importa nem substitui automaticamente o CF Panel anterior.**
 
 ## Funcionalidades
 
 - Cadastro de integrações Cloudflare + XUIOne, token e senha criptografados no banco local.
-- Sincronização de zonas ativas acessíveis ao token e LBs da tabela `servers` do XUIOne, excluindo o Main protegido.
+- Sincronização de zonas ativas acessíveis ao token e LBs da tabela `servers` do XUIOne, excluindo o Main protegido. A lista de zonas é validada na API a cada cinco minutos ou sob demanda pelo botão **Sincronizar domínios agora**. Só zonas com leitura DNS confirmada ficam disponíveis nos seletores. Zonas removidas são retiradas do catálogo operacional; referências históricas são preservadas.
 - Rotação por LB entre 5 e 60 minutos (padrão sugerido de 30); **0 pausa novas criações e rotações**, mas mantém a limpeza das filas já vencidas.
 - Quantidade de subdomínios por domínio por LB (1–20, padrão 2). Sem seleção: todas as zonas ativas sincronizadas do token. Seleção específica: somente essas zonas. Uma zona selecionada indisponível bloqueia a próxima criação daquele LB até revisão, sem apagar a geração ativa.
 - Configuração em massa e criação/rotação manual de todos os LBs habilitados; configuração individual continua disponível.
 - Grupos de até 100 operações por zona usando o endpoint oficial `/dns_records/batch`; criação e exclusão em requisições separadas.
 - Banco persistente local SQLite com uma geração ativa e no máximo uma em preparação por LB. Após gravação dos novos DNS no XUIOne, a geração anterior entra em carência de no mínimo 30 minutos; não é rotacionada novamente.
 - Exclusão em lote apenas de DNS criados e identificados pelo Lite (ID, nome, conteúdo e marcador de propriedade); confirmação por inventário completo para registros que já não existem. Depois, remove os nomes exatos do XUIOne de forma idempotente, preservando domínios alheios.
+- A perda de acesso a uma zona não confirma que seus registros DNS foram excluídos. Gerações em preparação ou em carência que incluem zonas revogadas são preservadas e aguardam restauração de acesso para reconciliação. Outras gerações continuam normalmente.
 - Se uma resposta da API se perder, os nomes e identificadores de propriedade já estarão registrados localmente. O worker reconcilia antes de repetir o lote.
 - Limite conservador de 750 requisições HTTP em janela móvel de 300 segundos para esta instalação, leitura de cabeçalhos de limitação e espera integral de `Retry-After` (com margem). Operações pendentes são retomadas sem contabilizar 429 como exclusão ou criação realizada.
 - Dashboard com DNS ativos gerenciados, em criação, em carência e exclusões vencidas. Filtros por integração, LB e estado, com paginação. Eventos e histórico de gerações excluídas são mantidos por sete dias.
@@ -20,7 +21,7 @@ Painel leve e independente para gerenciar DNS de load balancers autorizados no C
 
 A instalação é isolada de propósito: código em `/opt/cf-panel-lite`, estado e chave em `/var/lib/cf-panel-lite`, serviços `cf-panel-lite-*` e HTTP privado em `127.0.0.1:9000` por padrão nas novas instalações. Não instala nem reconfigura Nginx, PHP ou MariaDB local. Requer systemd e acesso de rede aos serviços remotos.
 
-O repositório é privado. Configure previamente acesso GitHub por SSH (deploy key somente leitura, ou chave do seu usuário autorizado). Não coloque tokens em URLs ou scripts.
+Clone o repositório por HTTPS quando público ou configure acesso GitHub por SSH (deploy key somente leitura, ou chave do seu usuário autorizado) quando privado. Não coloque tokens em URLs ou scripts.
 
 ```bash
 apt-get update
