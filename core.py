@@ -49,6 +49,20 @@ CREATE TABLE IF NOT EXISTS records(
  remote_id TEXT, gone INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS r_generation ON records(generation);
 CREATE INDEX IF NOT EXISTS g_state ON generations(state,retire_at);
+CREATE TABLE IF NOT EXISTS connection_checks(
+ account INTEGER NOT NULL REFERENCES accounts(id),
+ service TEXT NOT NULL CHECK(service IN ('cloudflare','xui')),
+ status TEXT NOT NULL CHECK(status IN ('pending','ok','error','waiting')),
+ message TEXT NOT NULL DEFAULT '', checked_at INTEGER,
+ retry_at INTEGER NOT NULL DEFAULT 0, request_id INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(account,service));
+CREATE TABLE IF NOT EXISTS manual_requests(
+ account INTEGER NOT NULL,sid INTEGER NOT NULL,requested_at INTEGER NOT NULL,
+ PRIMARY KEY(account,sid),FOREIGN KEY(account,sid) REFERENCES lbs(account,sid));
+CREATE TABLE IF NOT EXISTS lb_inventory(
+ account INTEGER NOT NULL,sid INTEGER NOT NULL,domains TEXT NOT NULL,
+ checked_at INTEGER NOT NULL,PRIMARY KEY(account,sid),
+ FOREIGN KEY(account,sid) REFERENCES lbs(account,sid));
 CREATE TABLE IF NOT EXISTS api_calls(at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS api_at ON api_calls(at);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,
@@ -220,6 +234,12 @@ class Cloudflare:
     def zones(self):
         return self.list_pages("/zones",{"status":"active"},per_page=50)
 
+    def check_dns(self,zone):
+        if not ZONE_ID.fullmatch(zone): raise ValueError("Zona inválida")
+        result=self.call("GET",f"/zones/{zone}/dns_records?per_page=5")["result"]
+        if not isinstance(result,list):
+            raise RuntimeError("Cloudflare: resposta DNS inválida")
+
     def inventory(self,zone):
         if not ZONE_ID.fullmatch(zone): raise ValueError("Zona inválida")
         records=self.list_pages(f"/zones/{zone}/dns_records",{"order":"name","direction":"asc"},per_page=1000)
@@ -246,7 +266,7 @@ class XUI:
 
     def list_servers(self):
         with self.connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT id,server_name,server_ip FROM servers WHERE id > %s ORDER BY id",(self.a["main_id"],))
+            cur.execute("SELECT id,server_name,server_ip,domain_name FROM servers WHERE id > %s ORDER BY id",(self.a["main_id"],))
             return cur.fetchall()
 
     def apply(self,sid,add=(),remove=()):
@@ -267,6 +287,7 @@ class XUI:
                     confirmed=split_domains(cur.fetchone()["domain_name"])
                     if confirmed!=new: raise RuntimeError("XUI: divergência após escrita")
                 conn.commit()
+                return confirmed
             except BaseException:
                 conn.rollback()
                 raise
@@ -389,25 +410,122 @@ def delete_zone(c,cf,zone,rows):
         with transaction(c):
             for r in batch: c.execute("UPDATE records SET gone=1 WHERE id=?",(r["id"],))
 
-def sync_account(c,a,cf,xui):
-    zones=cf.zones()
-    lbs=xui.list_servers()
+def request_check(c,aid,services=("cloudflare","xui")):
+    for service in services:
+        c.execute("""INSERT INTO connection_checks(account,service,status,message,retry_at)
+            VALUES(?,?,'pending','Aguardando worker',0)
+            ON CONFLICT(account,service) DO UPDATE SET status='pending',message='Aguardando worker',
+            retry_at=0,request_id=request_id+1""",(aid,service))
+
+def sync_cloudflare(c,a,cf):
+    zones=[z for z in cf.zones() if z.get("status")=="active" and ZONE_ID.fullmatch(z["id"])]
+    # Save the actual zone list even if one of the DNS-read capability checks fails.
     with transaction(c):
         c.execute("UPDATE zones SET available=0 WHERE account=?",(a["id"],))
         for z in zones:
-            if z.get("status")!="active" or not ZONE_ID.fullmatch(z["id"]): continue
             c.execute("""INSERT INTO zones(account,id,name,available) VALUES(?,?,?,1)
-                ON CONFLICT(account,id) DO UPDATE SET name=excluded.name,available=1""",(a["id"],z["id"],z["name"].lower()))
+                ON CONFLICT(account,id) DO UPDATE SET name=excluded.name,available=1""",
+                (a["id"],z["id"],z["name"].lower()))
+    for z in zones:
+        cf.check_dns(z["id"])
+    if not zones: return "Token aceito; nenhuma zona ativa acessível. Revise o escopo."
+    return f"API e leitura DNS OK · {len(zones)} zonas ativas. Escrita confirmada ao criar DNS."
+
+def save_inventory(c,aid,sid,domains):
+    if domains is not None:
+        c.execute("""INSERT INTO lb_inventory(account,sid,domains,checked_at) VALUES(?,?,?,?)
+            ON CONFLICT(account,sid) DO UPDATE SET domains=excluded.domains,checked_at=excluded.checked_at""",
+            (aid,sid,json.dumps(domains),now()))
+
+def sync_xui(c,a,xui):
+    lbs=xui.list_servers()
+    count=0
+    omitted=0
+    with transaction(c):
         c.execute("UPDATE lbs SET available=0 WHERE account=?",(a["id"],))
         for lb in lbs:
             if int(lb["id"])<=a["main_id"]: continue
             try: address=ip(lb["server_ip"])
-            except (TypeError,ValueError,AttributeError): continue
+            except (TypeError,ValueError,AttributeError):
+                omitted+=1
+                continue
             c.execute("""INSERT INTO lbs(account,sid,name,ip,available) VALUES(?,?,?,?,1)
                 ON CONFLICT(account,sid) DO UPDATE SET name=excluded.name,ip=excluded.ip,available=1""",
-                (a["id"],lb["id"],lb["server_name"],address))
-        c.execute("UPDATE accounts SET sync=0,error='',retry_at=0 WHERE id=?",(a["id"],))
-    event(c,a["id"],f"Sincronização: {len(zones)} zonas, {len(lbs)} LBs")
+                (a["id"],lb["id"],lb["server_name"] or f"LB {lb['id']}",address))
+            save_inventory(c,a["id"],lb["id"],split_domains(lb.get("domain_name")))
+            count+=1
+    result=f"Conexão e leitura OK · {count} LBs encontrados (Main protegido)."
+    if omitted: result+=f" {omitted} LB(s) ignorados: IP inválido."
+    return result
+
+def check_error(service,exc):
+    # Do not display raw SQL exceptions: they may include connection/account data.
+    if isinstance(exc,Deferred): return str(exc)
+    if isinstance(exc,CFError):
+        return str(exc)+(" · Revise token e permissões Zone Read / DNS Edit." if exc.status in (400,401,403) else "")
+    if service=="xui":
+        code=exc.args[0] if exc.args and isinstance(exc.args[0],int) else None
+        messages={
+            1044:"Acesso negado ao banco XUI; confira o GRANT.",
+            1045:"Usuário/senha incorretos ou usuário não autorizado para o IP de origem.",
+            1049:"Banco não existe; confira o nome do banco XUI.",
+            1054:"Coluna inexistente na tabela servers; confira a versão/esquema XUIOne.",
+            1142:"Permissão SELECT negada na tabela servers; confira o GRANT.",
+            1143:"Permissão negada em uma coluna de servers; confira o GRANT.",
+            1146:"Tabela servers não encontrada no banco informado.",
+            2002:"Não foi possível abrir conexão MySQL.",
+            2003:"Não foi possível conectar ao MySQL. Confira IP/porta, bind-address e firewall.",
+            2005:"Host MySQL não encontrado; confira o endereço.",
+            2006:"Conexão MySQL encerrada pelo servidor.",
+            2013:"Conexão MySQL perdida durante a consulta."}
+        if code in messages: return f"MySQL {code}: {messages[code]}"
+        if code is not None: return f"MySQL erro {code}; confira o servidor e as permissões."
+    if type(exc) in (RuntimeError,ValueError): return str(exc)[:300]
+    return f"{type(exc).__name__}: falha de conexão; confira a configuração."
+
+def run_checks(c,a,cf_factory,xui_factory):
+    aid=a["id"]
+    if a["sync"]:
+        with transaction(c):
+            request_check(c,aid)
+            c.execute("UPDATE accounts SET sync=0 WHERE id=?",(aid,))
+    # Upgrade existing installations without assuming the old sync succeeded.
+    for service in ("cloudflare","xui"):
+        c.execute("""INSERT OR IGNORE INTO connection_checks(account,service,status,message)
+                  VALUES(?,?,'pending','Aguardando validação inicial')""",(aid,service))
+    for check in c.execute("SELECT * FROM connection_checks WHERE account=? ORDER BY service",(aid,)).fetchall():
+        if check["status"]=="ok" or check["retry_at"]>now(): continue
+        service=check["service"]
+        try:
+            if service=="cloudflare":
+                message=sync_cloudflare(c,a,cf_factory(c,a))
+            else:
+                message=sync_xui(c,a,xui_factory(a))
+            status="ok";retry=0
+        except Deferred as exc:
+            status="waiting";message=check_error(service,exc)
+            retry=max(now()+10,int(meta(c,"resume_at","0")))
+        except Exception as exc:
+            status="error";message=check_error(service,exc)
+            retry=now()+60
+        # A new request made while the old check ran must not be overwritten.
+        updated=c.execute("""UPDATE connection_checks SET status=?,message=?,checked_at=?,retry_at=?
+                       WHERE account=? AND service=? AND request_id=?""",
+                       (status,message[:400],now(),retry,aid,service,check["request_id"])).rowcount
+        if updated: event(c,aid,f"{service.upper()}: {message[:300]}")
+    return c.execute("SELECT COUNT(*) FROM connection_checks WHERE account=? AND status='ok'",(aid,)).fetchone()[0]==2
+
+def queue_manual(c,aid,sid):
+    c.execute("""INSERT OR IGNORE INTO manual_requests(account,sid,requested_at) VALUES(?,?,?)""",(aid,sid,now()))
+
+def schedule_retire(c,aid,sid,grace):
+    if c.execute("SELECT 1 FROM generations WHERE account=? AND sid=? AND state='building'",(aid,sid)).fetchone():
+        raise ValueError("Há uma geração em preparação; conclua a operação antes de excluir.")
+    c.execute("DELETE FROM manual_requests WHERE account=? AND sid=?",(aid,sid))
+    c.execute("UPDATE lbs SET minutes=0,due=0 WHERE account=? AND sid=?",(aid,sid))
+    changed=c.execute("""UPDATE generations SET state='grace',retire_at=?
+        WHERE account=? AND sid=? AND state='active'""",(now()+max(30,grace)*60,aid,sid)).rowcount
+    return changed
 
 def cleanup(c,a,cf,xui):
     rows=c.execute("""SELECT r.* FROM records r JOIN generations g ON g.id=r.generation
@@ -424,15 +542,18 @@ def cleanup(c,a,cf,xui):
     for g in gens: bylb.setdefault(g["sid"],[]).append(g)
     for sid,gs in bylb.items():
         names=[r["name"] for g in gs for r in c.execute("SELECT name FROM records WHERE generation=?",(g["id"],))]
-        xui.apply(sid,remove=names)
+        domains=xui.apply(sid,remove=names)
         with transaction(c):
+            save_inventory(c,a["id"],sid,domains)
             for g in gs: c.execute("UPDATE generations SET state='deleted' WHERE id=?",(g["id"],))
         event(c,a["id"],f"LB {sid}: {len(names)} DNS antigos excluídos e reconciliados")
 
 def rotate(c,a,cf,xui):
-    lbs=c.execute("SELECT * FROM lbs WHERE account=? AND available=1 AND minutes>0 ORDER BY sid",(a["id"],)).fetchall()
+    lbs=c.execute("""SELECT l.*,m.requested_at AS manual_at FROM lbs l LEFT JOIN manual_requests m
+        ON m.account=l.account AND m.sid=l.sid WHERE l.account=? AND l.available=1
+        AND (l.minutes>0 OR m.sid IS NOT NULL) ORDER BY l.sid""",(a["id"],)).fetchall()
     for lb in lbs:
-        if lb["due"]>now(): continue
+        if lb["manual_at"] is None and lb["due"]>now(): continue
         existing=c.execute("SELECT id FROM generations WHERE account=? AND sid=? AND state='building'",
                            (a["id"],lb["sid"])).fetchone()
         if existing: continue
@@ -443,20 +564,22 @@ def rotate(c,a,cf,xui):
             c.execute("UPDATE lbs SET error=? WHERE account=? AND sid=?",(str(exc),a["id"],lb["sid"]))
     rows=c.execute("""SELECT r.* FROM records r JOIN generations g ON g.id=r.generation
         JOIN lbs l ON l.account=g.account AND l.sid=g.sid
-        WHERE g.account=? AND g.state='building' AND l.minutes>0 AND l.available=1 ORDER BY r.id""",
+        WHERE g.account=? AND g.state='building' AND l.available=1 AND
+        (l.minutes>0 OR EXISTS(SELECT 1 FROM manual_requests m WHERE m.account=l.account AND m.sid=l.sid)) ORDER BY r.id""",
         (a["id"],)).fetchall()
     # All LBs share batch calls grouped by Cloudflare zone.
     for zone,records in group(rows).items():
         create_zone(c,cf,zone,records)
     gens=c.execute("""SELECT g.*,l.minutes,l.grace AS current_grace FROM generations g
         JOIN lbs l ON l.account=g.account AND l.sid=g.sid
-        WHERE g.account=? AND g.state='building' AND l.minutes>0 AND l.available=1
+        WHERE g.account=? AND g.state='building' AND l.available=1 AND
+        (l.minutes>0 OR EXISTS(SELECT 1 FROM manual_requests m WHERE m.account=l.account AND m.sid=l.sid))
         AND NOT EXISTS(SELECT 1 FROM records r WHERE r.generation=g.id AND r.remote_id IS NULL)
         ORDER BY g.sid""",(a["id"],)).fetchall()
     for g in gens:
         names=[r["name"] for r in c.execute("SELECT name FROM records WHERE generation=?",(g["id"],))]
         if not names: raise RuntimeError("Geração vazia; publicação bloqueada")
-        xui.apply(g["sid"],add=names)
+        domains=xui.apply(g["sid"],add=names)
         t=now()
         # Only after DNS and XUI are confirmed, retire the previous active set.
         with transaction(c):
@@ -465,25 +588,29 @@ def rotate(c,a,cf,xui):
                 WHERE account=? AND sid=? AND state='active'""",(t+grace,a["id"],g["sid"]))
             c.execute("UPDATE generations SET state='active',published=? WHERE id=?",(t,g["id"]))
             c.execute("UPDATE lbs SET due=?,error='' WHERE account=? AND sid=?",(t+g["minutes"]*60,a["id"],g["sid"]))
+            save_inventory(c,a["id"],g["sid"],domains)
+            c.execute("DELETE FROM manual_requests WHERE account=? AND sid=?",(a["id"],g["sid"]))
         event(c,a["id"],f"LB {g['sid']}: {len(names)} DNS publicados; carência {grace//60} min")
 
 def tick(c,cf_factory=Cloudflare,xui_factory=XUI):
+    setmeta(c,"worker_started",now())
     for a in c.execute("SELECT * FROM accounts ORDER BY id").fetchall():
+        # Connection diagnostics are independent, even while Cloudflare is throttled.
+        if not run_checks(c,a,cf_factory,xui_factory): continue
         if a["retry_at"]>now(): continue
-        if int(meta(c,"resume_at","0"))>now(): break
+        if int(meta(c,"resume_at","0"))>now(): continue
         try:
             cf=cf_factory(c,a)
             xui=xui_factory(a)
-            if a["sync"]: sync_account(c,a,cf,xui)
             cleanup(c,a,cf,xui)
             rotate(c,a,cf,xui)
             c.execute("UPDATE accounts SET error='',retry_at=0 WHERE id=?",(a["id"],))
         except Deferred as exc:
             event(c,a["id"],str(exc))
-            break
+            continue
         except Exception as exc:
             # Do not leak connection strings, token, raw database errors or payloads.
-            msg=str(exc) if type(exc) in (RuntimeError,ValueError,CFError) else type(exc).__name__
+            msg=check_error("cloudflare" if isinstance(exc,CFError) else "xui",exc)
             c.execute("UPDATE accounts SET error=?,retry_at=? WHERE id=?",(msg[:300],now()+60,a["id"]))
             event(c,a["id"],"Reagendado: "+msg[:300])
     # Bound log history without deleting the lifecycle journal.
@@ -493,3 +620,4 @@ def tick(c,cf_factory=Cloudflare,xui_factory=XUI):
         c.execute("""DELETE FROM records WHERE generation IN
             (SELECT id FROM generations WHERE state='deleted' AND retire_at<?)""",(cutoff,))
         c.execute("DELETE FROM generations WHERE state='deleted' AND retire_at<?",(cutoff,))
+    setmeta(c,"worker_finished",now())

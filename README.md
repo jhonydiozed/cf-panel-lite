@@ -1,4 +1,4 @@
-# CF Panel Lite 0.1.2
+# CF Panel Lite 0.2.0
 
 Painel leve e independente para gerenciar DNS de load balancers autorizados no Cloudflare e XUIOne. **Não importa nem substitui automaticamente o CF Panel anterior.**
 
@@ -14,7 +14,7 @@ Painel leve e independente para gerenciar DNS de load balancers autorizados no C
 - Exclusão em lote apenas de DNS criados e identificados pelo Lite (ID, nome, conteúdo e marcador de propriedade); confirmação por inventário completo para registros que já não existem. Depois, remove os nomes exatos do XUIOne de forma idempotente, preservando domínios alheios.
 - Se uma resposta da API se perder, os nomes e identificadores de propriedade já estarão registrados localmente. O worker reconcilia antes de repetir o lote.
 - Limite conservador de 750 requisições HTTP em janela móvel de 300 segundos para esta instalação, leitura de cabeçalhos de limitação e espera integral de `Retry-After` (com margem). Operações pendentes são retomadas sem contabilizar 429 como exclusão ou criação realizada.
-- Dashboard com DNS ativos gerenciados, em criação, em carência e exclusões vencidas. Eventos e histórico de gerações excluídas são mantidos por sete dias.
+- Dashboard com DNS ativos gerenciados, em criação, em carência e exclusões vencidas. Filtros por integração, LB e estado, com paginação. Eventos e histórico de gerações excluídas são mantidos por sete dias.
 
 ## Instalação — Ubuntu 22.04 ou 24.04
 
@@ -58,11 +58,17 @@ A configuração permanece em `/etc/cf-panel-lite.env`; o update não sobrescrev
 
 1. Crie um API token Cloudflare restrito às zonas desejadas, com permissões **Zone / Zone / Read** e **Zone / DNS / Edit**. Não é necessária a Global API Key.
 2. Configure uma integração: nome, token, host/porta do banco do XUIOne, nome do banco, usuário, senha e ID do Main. Use uma rede privada, VPN ou túnel protegido para MySQL; o conector MySQL desta versão não negocia TLS explicitamente. O usuário de banco precisa de SELECT nos campos `servers.id`, `servers.server_name`, `servers.server_ip`, `servers.domain_name` e UPDATE de `servers.domain_name`. Use tabela transacional InnoDB.
-3. Aguarde a sincronização (atualize a página) e selecione o LB de teste. Nenhum LB inicia automaticamente habilitado. Configure 30 min, quantidade 2, carência 30 min e as zonas desejadas.
+3. Ao salvar, Cloudflare e XUIOne ganham testes independentes, com último horário, resultado e mensagem de erro. Clique em **Atualizar status** após o ciclo do worker (normalmente a cada 10 segundos quando ocioso). O teste Cloudflare verifica a listagem de zonas e leitura DNS; o teste XUIOne consulta a tabela servers. Nenhum teste cria ou exclui DNS. Permissões de escrita são validadas na operação efetiva. Se um teste falhar, é possível editar dados sem expor o token/senha armazenados e testar novamente. Se o worker não registrar execução, consulte seu timer e journal. Selecione o LB de teste. Nenhum LB inicia automaticamente habilitado. Configure 30 min, quantidade 2, carência 30 min e as zonas desejadas.
 4. Aguarde o worker confirmar o novo lote. Confira os nomes no Cloudflare e no XUIOne. Confirme que o Main e os demais domínios permanecem intocados.
 5. Faça um ciclo de rotação do LB de teste para validar a carência e a exclusão. Só depois configure todos os LBs. A ação “Configurar todos os LBs” mantém a seleção individual de zonas, mas aplica quantidade, rotação e carência informadas a todos os LBs disponíveis.
 
 **Importante para migração:** não rode os dois workers gerenciando os mesmos LBs. O Lite não adota nem exclui automaticamente registros criados pelo CF Panel antigo, incluindo suas filas pendentes. Faça a migração separadamente, com backup e inventário; evite deletar DNS de produção às cegas. Use outra VPS ou os mesmos recursos somente após controlar o gerenciamento anterior. Um cadastro por banco XUI é permitido; evite cadastrar o mesmo banco com aliases de host.
+
+### Operações manuais
+
+Mesmo com rotação automática em 0, o botão **Criar DNS** cria uma geração conforme os domínios e a quantidade configurados. **Rotacionar DNS** substitui a geração atual e preserva a antiga durante a carência. Ações em massa permitem criar DNS nos LBs sem geração ativa ou rotacionar todos os LBs disponíveis. A ação explícita **Excluir DNS** exige confirmação, pausa a rotação do LB e agenda sua geração ativa para exclusão após pelo menos 30 minutos, sem criar substituta; use-a somente quando quiser desativar os DNS do LB. Excluir em massa funciona da mesma forma. Não são descartadas gerações em preparação: conclua-as antes de solicitar exclusão. Registros externos/manuais não são adotados nem removidos pelo Lite.
+
+Os dois testes de conexão podem ser executados separadamente; uma falha na Cloudflare não impede o inventário XUI. Quando o XUI estiver conectado, os domínios existentes em cada LB podem ser consultados nos detalhes da configuração. Isso inclui nomes não gerenciados pelo Lite. Os resultados de conexão são da última verificação, não monitoramento contínuo.
 
 ### Exemplo: 16 LBs, 5 zonas, 2 DNS por zona
 
@@ -124,7 +130,7 @@ bash -n install.sh update.sh
 
 Os testes usam Cloudflare e XUI simulados e verificam lote de 160, domínios específicos, carência, exclusão de DNS ausente, falha/retomada, 429, limite local, proteção de registros alterados e login/CSRF. Esta é a primeira versão: não foi executada com seus tokens, banco XUI de produção ou systemd real. Faça primeiro o teste controlado de um único LB.
 
-Esta versão tem um administrador local, sem os módulos de monitoramento, revenda, multiusuários, notificações e outras funções do painel completo. Não há importação ou adoção automática de DNS antigos, nem edição/exclusão direta de integrações pela interface nesta primeira versão.
+Esta versão tem um administrador local, sem os módulos de monitoramento, revenda, multiusuários, notificações e outras funções do painel completo. Não há importação ou adoção automática de DNS antigos. Credenciais de integrações podem ser editadas; a remoção direta de integrações não é oferecida enquanto houver histórico.
 
 ## Referências da API
 

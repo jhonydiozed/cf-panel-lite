@@ -17,6 +17,15 @@ class FakeCF:
         self.next=1
         self.lose=False
         self.block=False
+        self.fail_check=False
+        self.zone_list=[{"id":f"{i+100:032x}","name":f"zone{i}.example.com","status":"active"} for i in range(5)]
+
+    def zones(self):
+        if self.fail_check: raise core.CFError(403,[10000])
+        return self.zone_list
+
+    def check_dns(self,zone):
+        if self.fail_check: raise core.CFError(403,[10000])
 
     def inventory(self,zone):
         return list(self.data.setdefault(zone,{}).values())
@@ -47,11 +56,18 @@ class FakeXUI:
         self.domains={}
         self.calls=[]
         self.fail=False
+        self.fail_check=False
+        self.servers=[]
+
+    def list_servers(self):
+        if self.fail_check: raise RuntimeError("XUI: teste de conexão falhou")
+        return self.servers
 
     def apply(self,sid,add=(),remove=()):
         if self.fail: raise RuntimeError("XUI indisponível")
         self.calls.append((sid,list(add),list(remove)))
         self.domains[sid]=core.merge_domains(self.domains.get(sid,["manual.example.com"]),add,remove)
+        return self.domains[sid]
 
 class TestLifecycle(unittest.TestCase):
     def setUp(self):
@@ -73,6 +89,8 @@ class TestLifecycle(unittest.TestCase):
             self.c.execute("INSERT INTO zones(account,id,name) VALUES(1,?,?)",(f"{i+100:032x}",f"zone{i}.example.com"))
         self.cf=FakeCF()
         self.xui=FakeXUI()
+        self.c.executemany("INSERT INTO connection_checks(account,service,status,message) VALUES(1,?,'ok','mock')",
+                           [("cloudflare",),("xui",)])
 
     def lb(self,sid,minutes=30,quantity=2,selected=None):
         self.c.execute("INSERT INTO lbs(account,sid,name,ip,minutes,quantity,selected) VALUES(1,?,?,?,?,?,?)",
@@ -215,6 +233,81 @@ class TestLifecycle(unittest.TestCase):
             self.assertFalse(web.client_allowed({"REMOTE_ADDR":"192.0.2.10"}))
         with patch.dict("os.environ",{"CF_LITE_BIND":"0.0.0.0:9000","CF_LITE_ALLOWED_CLIENTS":""}):
             self.assertFalse(web.client_allowed({"REMOTE_ADDR":"192.0.2.10"}))
+
+    def test_connections_checked_independently(self):
+        self.xui.servers=[{"id":1,"server_name":"MAIN","server_ip":"192.0.2.1","domain_name":"main.example.com"},
+                          {"id":2,"server_name":"LB test","server_ip":"192.0.2.2","domain_name":"old.example.com"}]
+        core.request_check(self.c,1)
+        self.cf.fail_check=True
+        self.cycle()
+        statuses={r["service"]:r["status"] for r in self.c.execute("SELECT * FROM connection_checks")}
+        self.assertEqual(statuses,{"cloudflare":"error","xui":"ok"})
+        self.assertEqual([r["sid"] for r in self.c.execute("SELECT * FROM lbs")],[2])
+        self.assertIn("old.example.com",self.c.execute("SELECT domains FROM lb_inventory").fetchone()[0])
+        self.assertEqual(self.remote_count(),0)
+        self.cf.fail_check=False
+        self.clock+=61
+        core.request_check(self.c,1,("cloudflare",))
+        self.cycle()
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM connection_checks WHERE status='ok'").fetchone()[0],2)
+        self.assertEqual(self.remote_count(),0)
+        core.request_check(self.c,1,("cloudflare","xui"))
+        core.setmeta(self.c,"resume_at",self.clock+300)
+        # A Cloudflare cooldown must not prevent even a second XUI check.
+        def defer(*args): raise core.Deferred("Rate limit test")
+        with patch.object(self.cf,"zones",side_effect=defer):
+            self.cycle()
+        statuses={r["service"]:r["status"] for r in self.c.execute("SELECT * FROM connection_checks")}
+        self.assertEqual(statuses,{"cloudflare":"waiting","xui":"ok"})
+
+    def test_manual_create_rotate_retire_while_paused(self):
+        self.lb(2,minutes=0)
+        f={"action":["force"],"account":["1"],"sid":["2"]}
+        web.post(self.c,f)
+        web.post(self.c,f)
+        self.cycle()
+        self.assertEqual(self.counts("active"),10)
+        self.assertEqual(self.remote_count(),10)
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM manual_requests").fetchone()[0],0)
+        self.clock+=1800
+        self.cycle()
+        self.assertEqual(self.remote_count(),10)
+        web.post(self.c,f)
+        self.cycle()
+        self.assertEqual(self.counts("active"),10)
+        self.assertEqual(self.counts("grace"),10)
+        retire={"action":["retire"],"account":["1"],"sid":["2"]}
+        with self.assertRaises(ValueError): web.post(self.c,retire)
+        retire["confirm"]=["yes"]
+        web.post(self.c,retire)
+        self.assertEqual(self.counts("active"),0)
+        self.assertEqual(self.counts("grace"),20)
+        self.clock+=1799
+        self.cycle()
+        self.assertEqual(self.remote_count(),20)
+        self.clock+=1
+        self.cycle()
+        self.assertEqual(self.remote_count(),0)
+        self.assertEqual(self.xui.domains[2],["manual.example.com"])
+
+    def test_account_save_without_worker_lock(self):
+        web.set_password(self.c,"long-test-password-123")
+        token=web.ticket(self.c)
+        from urllib.parse import urlencode
+        body=urlencode({"action":"add_account","csrf":web.csrf(self.c,token),"name":"Integration2",
+            "token":"fake-token","host":"db.example.com","port":"3306","dbname":"xui","dbuser":"demo","dbpass":"demo-pass","main_id":"1"}).encode()
+        started=[]
+        with core.lock():
+            resp=web.application({"PATH_INFO":"/","REQUEST_METHOD":"POST","HTTP_COOKIE":"cf_lite_session="+token,
+                "CONTENT_LENGTH":str(len(body)),"wsgi.input":io.BytesIO(body)},lambda status,headers:started.append(status))
+        html=b"".join(resp).decode()
+        self.assertEqual(started,["200 OK"])
+        self.assertIn("Integração salva com sucesso",html)
+        self.assertIn("Integration2",html)
+        self.assertIn("Testar conexão",html)
+        self.assertNotIn("fake-token",html)
+        self.assertNotIn("demo-pass",html)
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM connection_checks WHERE account=2 AND status='pending'").fetchone()[0],2)
 
     def test_public_direct_requires_login(self):
         web.set_password(self.c,"long-test-password-123")

@@ -51,7 +51,7 @@ def input_field(name,label,kind="text",value="",attrs=""):
     return f'<label>{esc(label)}<input name="{name}" type="{kind}" value="{esc(value)}" {attrs}></label>'
 
 def form(token,action,inner,button,cls=""):
-    return f'<form method="post" class="{cls}"><input type="hidden" name="csrf" value="{esc(token)}"><input type="hidden" name="action" value="{action}">{inner}<button type="submit">{esc(button)}</button></form>'
+    return f'<form method="post" action="/" class="{cls}"><input type="hidden" name="csrf" value="{esc(token)}"><input type="hidden" name="action" value="{action}">{inner}<button type="submit">{esc(button)}</button></form>'
 
 def hidden(k,v):
     return f'<input type="hidden" name="{k}" value="{esc(v)}">'
@@ -70,6 +70,7 @@ input[type=checkbox]{display:inline;width:auto;margin-right:5px;accent-color:var
 form{margin:0}form:not(.inline)>button{margin-top:12px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:11px 8px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}
 small,.muted{color:var(--muted)}.warn{color:#ffcb77}.error{color:#ff9e9e}.success{color:var(--accent)}.tabs{display:flex;gap:10px;flex-wrap:wrap}details>summary{cursor:pointer;color:var(--accent);font-weight:650}details[open]>summary{margin-bottom:12px}
 .zone{display:inline-block;margin:2px 12px 2px 0}.msg{background:#18382f;padding:12px;border-radius:8px;margin:16px 0}.login{max-width:420px;margin:8vh auto}.login label{margin-bottom:14px}
+form.danger button{background:#753b43;color:#ffe2e2}details{margin:10px 0}.stat p{margin-top:8px}.stat form{margin-top:10px}
 a{color:var(--accent)}.mono{font-family:ui-monospace,monospace;word-break:break-word}.pill{padding:3px 8px;border:1px solid var(--line);border-radius:20px;white-space:nowrap}
 @media(max-width:720px){main{padding:20px 12px}header{padding:14px}.panel{padding:13px}.stats{grid-template-columns:1fr 1fr}}
 """
@@ -94,17 +95,57 @@ def number(form,name,low,high):
 def val(f,k,default=""):
     return f.get(k,[default])[0].strip()
 
-def account_add(c,f):
+def account_id(c,f):
+    aid=number(f,"account",1,2147483647)
+    a=c.execute("SELECT * FROM accounts WHERE id=?",(aid,)).fetchone()
+    if not a: raise ValueError("Integração não encontrada.")
+    return a
+
+def account_fields(f,existing=None):
     name=val(f,"name")
-    host=val(f,"host")
+    host=val(f,"host").lower()
     database=val(f,"dbname")
     dbuser=val(f,"dbuser")
     token=val(f,"token")
     secret=f.get("dbpass",[""])[0]
-    if not name or len(name)>100 or not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}",host) or not re.fullmatch(r"[A-Za-z0-9_$-]{1,64}",database) or not dbuser or not token or not secret:
-        raise ValueError("Preencha todos os dados da integração e revise host/banco")
-    c.execute("""INSERT INTO accounts(name,token,host,port,dbname,dbuser,dbpass,main_id)
-        VALUES(?,?,?,?,?,?,?,?)""",(name,core.encrypt(token),host.lower(),number(f,"port",1,65535),database,dbuser,core.encrypt(secret),number(f,"main_id",1,2147483647)))
+    if not name or len(name)>100 or not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}",host) or not re.fullmatch(r"[A-Za-z0-9_$-]{1,64}",database) or not dbuser or (existing is None and (not token or not secret)):
+        raise ValueError("Preencha todos os dados da integração e revise host/banco.")
+    return (name,core.encrypt(token) if token else existing["token"],host,number(f,"port",1,65535),
+            database,dbuser,core.encrypt(secret) if secret else existing["dbpass"],number(f,"main_id",1,2147483647))
+
+def account_add(c,f):
+    fields=account_fields(f)
+    with core.transaction(c):
+        aid=c.execute("""INSERT INTO accounts(name,token,host,port,dbname,dbuser,dbpass,main_id,sync)
+            VALUES(?,?,?,?,?,?,?,?,0)""",fields).lastrowid
+        core.request_check(c,aid)
+        core.event(c,aid,"Integração cadastrada; testes de conexão pendentes.")
+    return aid
+
+def account_update(c,f):
+    a=account_id(c,f)
+    fields=account_fields(f,a)
+    # Never point a managed generation to another DB or change the protected ID
+    # while records are still active, building or in grace.
+    if (fields[2],fields[3],fields[4],fields[7])!=(a["host"],a["port"],a["dbname"],a["main_id"]):
+        if c.execute("SELECT 1 FROM generations WHERE account=? AND state!='deleted'",(a["id"],)).fetchone():
+            raise ValueError("Há registros gerenciados neste XUI. Host, banco e Main não podem ser trocados até concluir a exclusão.")
+        if c.execute("SELECT 1 FROM generations WHERE account=?",(a["id"],)).fetchone():
+            raise ValueError("Para trocar o XUI de uma integração com histórico, cadastre outra integração.")
+        with core.transaction(c):
+            c.execute("DELETE FROM manual_requests WHERE account=?",(a["id"],))
+            c.execute("DELETE FROM lb_inventory WHERE account=?",(a["id"],))
+            c.execute("DELETE FROM lbs WHERE account=?",(a["id"],))
+            c.execute("UPDATE accounts SET name=?,token=?,host=?,port=?,dbname=?,dbuser=?,dbpass=?,main_id=?,sync=0,retry_at=0,error='' WHERE id=?",fields+(a["id"],))
+            core.request_check(c,a["id"])
+    else:
+        with core.transaction(c):
+            c.execute("UPDATE accounts SET name=?,token=?,host=?,port=?,dbname=?,dbuser=?,dbpass=?,main_id=?,sync=0,retry_at=0,error='' WHERE id=?",fields+(a["id"],))
+            core.request_check(c,a["id"])
+
+def ready_for_manual(c,aid):
+    if c.execute("SELECT COUNT(*) FROM connection_checks WHERE account=? AND status='ok'",(aid,)).fetchone()[0]!=2:
+        raise ValueError("Valide Cloudflare e XUIOne antes de criar/rotacionar DNS.")
 
 def ids(c,f):
     aid=number(f,"account",1,2147483647)
@@ -133,20 +174,54 @@ def update_lb(c,f):
 
 def post(c,f):
     action=val(f,"action")
-    if action=="add_account": account_add(c,f); return "Integração adicionada. Sincronização enfileirada."
-    if action=="sync":
-        c.execute("UPDATE accounts SET sync=1,retry_at=0 WHERE id=?",(number(f,"account",1,2147483647),))
-        return "Sincronização enfileirada."
+    if action=="add_account":
+        account_add(c,f)
+        return "Integração salva com sucesso. Os dois testes estão na fila; clique em Atualizar status em alguns segundos."
+    if action=="edit_account":
+        account_update(c,f)
+        return "Configuração atualizada. Novos testes de conexão enfileirados."
+    if action in ("sync","test_cf","test_xui"):
+        aid=account_id(c,f)["id"]
+        services={"sync":("cloudflare","xui"),"test_cf":("cloudflare",),"test_xui":("xui",)}[action]
+        with core.transaction(c):
+            core.request_check(c,aid,services)
+            c.execute("UPDATE accounts SET retry_at=0 WHERE id=?",(aid,))
+        return "Teste solicitado. Aguarde o worker e clique em Atualizar status."
     if action=="save_lb": update_lb(c,f); return "Configuração salva."
     if action=="force":
         aid,sid,lb=ids(c,f)
-        if not lb["minutes"] or not lb["available"]: raise ValueError("Ative primeiro a rotação desse LB")
-        c.execute("UPDATE lbs SET due=0 WHERE account=? AND sid=?",(aid,sid))
-        return "Criação/rotação enfileirada."
-    if action=="all":
-        aid=number(f,"account",1,2147483647)
-        c.execute("UPDATE lbs SET due=0 WHERE account=? AND minutes>0 AND available=1",(aid,))
-        return "Todos os LBs habilitados foram enfileirados."
+        with core.transaction(c):
+            aid,sid,lb=ids(c,f)
+            ready_for_manual(c,aid)
+            if not lb["available"]: raise ValueError("LB indisponível.")
+            core.selected_zones(c,lb)
+            core.queue_manual(c,aid,sid)
+        return "Criação/rotação manual enfileirada, mesmo com rotação automática em 0."
+    if action in ("all","create_missing"):
+        aid=account_id(c,f)["id"]
+        ready_for_manual(c,aid)
+        candidates=c.execute("SELECT * FROM lbs WHERE account=? AND available=1",(aid,)).fetchall()
+        queued=0
+        with core.transaction(c):
+            for lb in candidates:
+                if action=="create_missing" and c.execute("SELECT 1 FROM generations WHERE account=? AND sid=? AND state='active'",(aid,lb["sid"])).fetchone():
+                    continue
+                core.selected_zones(c,lb)
+                core.queue_manual(c,aid,lb["sid"])
+                queued+=1
+        return f"{queued} LB(s) enfileirados. A rotação automática não foi alterada."
+    if action in ("retire","retire_all"):
+        if val(f,"confirm")!="yes": raise ValueError("Confirme a exclusão após a carência.")
+        if action=="retire":
+            aid,sid,lb=ids(c,f)
+            candidates=[lb]
+        else:
+            aid=account_id(c,f)["id"]
+            candidates=c.execute("SELECT * FROM lbs WHERE account=?",(aid,)).fetchall()
+        with core.transaction(c):
+            retired=sum(core.schedule_retire(c,aid,lb["sid"],lb["grace"]) for lb in candidates)
+        core.event(c,aid,f"Exclusão manual agendada: {retired} geração(ões); rotação pausada.")
+        return f"{retired} geração(ões) serão excluídas após a carência. Rotação pausada."
     if action=="configure_all":
         aid=number(f,"account",1,2147483647)
         minutes=number(f,"minutes",0,60)
@@ -159,14 +234,15 @@ def post(c,f):
         return "Configuração aplicada a todos os LBs disponíveis (seleção individual preservada)."
     raise ValueError("Ação inválida")
 
-def dashboard(c,session,msg=""):
+def dashboard(c,session,msg="",query=None):
     token=csrf(c,session)
+    query=query or {}
     counts={r["state"]:r["n"] for r in c.execute("""SELECT g.state,COUNT(r.id) n FROM generations g
          JOIN records r ON r.generation=g.id GROUP BY g.state""")}
     overdue=c.execute("""SELECT COUNT(*) FROM records r JOIN generations g ON g.id=r.generation
         WHERE g.state='grace' AND g.retire_at<=?""",(core.now(),)).fetchone()[0]
     resume=max(0,int(core.meta(c,"resume_at","0"))-core.now())
-    out=['<header><div class="brand">CF <span>Panel Lite</span></div><div class="tabs"><a href="/">Atualizar</a>',
+    out=['<header><div class="brand">CF <span>Panel Lite</span></div><div class="tabs"><a href="/">Atualizar status</a>',
          form(token,"logout","","Sair","inline"),'</div></header><main><h1>DNS e Load Balancers</h1><p>Gerencie os registros DNS por LB, com substituição em lote e exclusão após carência.</p>']
     if msg: out.append('<div class="msg">'+esc(msg)+'</div>')
     out.append('<div class="stats">')
@@ -174,24 +250,60 @@ def dashboard(c,session,msg=""):
         out.append(f'<div class="stat"><strong>{n}</strong>{label}</div>')
     out.append('</div>')
     if resume: out.append(f'<div class="panel warn">Cloudflare: espera compartilhada de {resume}s. Nenhuma operação será perdida.</div>')
-    out.append('<div class="panel"><details><summary>Adicionar integração Cloudflare + XUI</summary>')
+    accounts=c.execute("SELECT * FROM accounts ORDER BY id").fetchall()
+    started=int(core.meta(c,"worker_started","0"))
+    finished=int(core.meta(c,"worker_finished","0"))
+    worker_text=(
+        f"Último ciclo concluído: {stamp(finished)}" if finished and finished>=started else
+        f"Ciclo iniciado: {stamp(started)}" if started else "Worker ainda não registrou execução.")
+    css="success" if finished and core.now()-finished<=120 else "warn"
+    out.append(f'<div class="panel row"><div><b>Worker</b> · <span class="{css}">{esc(worker_text)}</span></div><a href="/">Atualizar status</a></div>')
+    if not accounts:
+        out.append('<div class="panel"><h2>Nenhuma integração cadastrada</h2><p>Salve a integração abaixo. Os testes de Cloudflare e XUIOne serão exibidos separadamente e os LBs aparecerão após a consulta ao banco.</p></div>')
+    out.append('<div class="panel"><details'+(' open' if not accounts else '')+'><summary>Adicionar integração Cloudflare + XUI</summary>')
     fields=[input_field("name","Nome da integração",attrs="required"),input_field("token","Cloudflare API Token","password",attrs="required autocomplete=off"),input_field("host","Host do banco XUI",attrs="required"),input_field("port","Porta","number",3306,"required min=1 max=65535"),input_field("dbname","Banco XUI",value="xui",attrs="required"),input_field("dbuser","Usuário MySQL",attrs="required"),input_field("dbpass","Senha MySQL","password",attrs="required autocomplete=off"),input_field("main_id","ID do Main protegido","number",1,"required min=1")]
-    out.append(form(token,"add_account",'<div class="grid">'+''.join(fields)+'</div>',"Adicionar"))
+    out.append(form(token,"add_account",'<div class="grid">'+''.join(fields)+'</div>',"Salvar e testar conexão"))
     out.append("</details></div>")
-    for a in c.execute("SELECT * FROM accounts ORDER BY id").fetchall():
+    for a in accounts:
         aid=a["id"]
         aidfield=hidden("account",aid)
         zones=c.execute("SELECT * FROM zones WHERE account=? ORDER BY name",(aid,)).fetchall()
         lbs=c.execute("SELECT * FROM lbs WHERE account=? ORDER BY sid",(aid,)).fetchall()
         zone_names={z["id"]:z["name"] for z in zones}
         out.append(f'<section class="panel"><div class="row"><div><h2>{esc(a["name"])}</h2><p>{len(lbs)} LBs · {sum(z["available"] for z in zones)} domínios disponíveis</p></div><div class="tabs">')
-        out.append(form(token,"sync",aidfield,"Sincronizar","inline"))
-        out.append(form(token,"all",aidfield,"Criar/rotacionar todos ativos","inline"))
+        out.append(form(token,"sync",aidfield,"Testar ambas / sincronizar","inline"))
         out.append('</div></div>')
-        if a["sync"]: out.append('<p class="warn">Sincronização pendente.</p>')
-        if a["error"]: out.append('<p class="error">'+esc(a["error"])+'</p>')
-        out.append('<p>'+esc(", ".join(z["name"] for z in zones if z["available"]) or "Nenhum domínio sincronizado")+'</p>')
+        checks={r["service"]:r for r in c.execute("SELECT * FROM connection_checks WHERE account=?",(aid,))}
+        out.append('<div class="grid">')
+        for service,title,act in (("cloudflare","Cloudflare API","test_cf"),("xui","XUIOne / MySQL","test_xui")):
+            check=checks.get(service)
+            state=check["status"] if check else "pending"
+            label={"ok":"Conectado","error":"Falha","waiting":"Aguardando API","pending":"Pendente"}[state]
+            color={"ok":"success","error":"error","waiting":"warn","pending":"warn"}[state]
+            out.append(f'<div class="stat"><div class="row"><b>{title}</b><span class="pill {color}">{label}</span></div>')
+            if service=="xui": out.append(f'<small>{esc(a["host"])}:{a["port"]} / {esc(a["dbname"])}</small>')
+            out.append(f'<p>{esc(check["message"] if check else "Aguardando primeira validação")}</p>')
+            if check and check["checked_at"]: out.append(f'<small>Último teste: {stamp(check["checked_at"])}</small>')
+            out.append(form(token,act,aidfield,"Testar conexão","inline")+'</div>')
+        out.append('</div>')
+        ready=all(checks.get(k) and checks[k]["status"]=="ok" for k in ("cloudflare","xui"))
+        if a["error"]: out.append('<p class="error">Operação: '+esc(a["error"])+'</p>')
+        out.append('<h3>Domínios do token</h3><p>'+esc(", ".join(z["name"] for z in zones if z["available"]) or "Nenhum domínio sincronizado")+'</p>')
+        edit=[input_field("name","Nome",value=a["name"],attrs="required"),input_field("token","Novo token (opcional)","password",attrs="autocomplete=off"),
+              input_field("host","Host XUI",value=a["host"],attrs="required"),input_field("port","Porta","number",a["port"],"required min=1 max=65535"),
+              input_field("dbname","Banco XUI",value=a["dbname"],attrs="required"),input_field("dbuser","Usuário MySQL",value=a["dbuser"],attrs="required"),
+              input_field("dbpass","Nova senha MySQL (opcional)","password",attrs="autocomplete=off"),input_field("main_id","Main protegido","number",a["main_id"],"required min=1")]
+        out.append('<details><summary>Editar conexão / credenciais</summary>'+form(token,"edit_account",aidfield+'<div class="grid">'+''.join(edit)+'</div>',"Salvar e testar")+'</details>')
+        if not ready: out.append('<p class="warn">Valide ambas as conexões para liberar criação/rotação de DNS. Os testes não alteram registros.</p>')
+        if not lbs: out.append('<p class="warn">Nenhum LB consultado. Confira o status do XUIOne e o ID do Main.</p>')
         if lbs:
+            out.append('<div class="row"><h3>Gerenciamento de CDNs</h3><div class="tabs">')
+            if ready:
+                out.append(form(token,"create_missing",aidfield,"Criar DNS faltantes","inline"))
+                out.append(form(token,"all",aidfield,"Rotacionar todos os LBs","inline"))
+            out.append('</div></div>')
+            out.append('<details><summary>Excluir DNS gerenciados de todos os LBs</summary><p>Agenda a exclusão da geração ativa depois da carência e pausa a rotação. DNS externos não serão removidos.</p>')
+            out.append(form(token,"retire_all",aidfield+'<label><input type="checkbox" name="confirm" value="yes" required>Confirmo a remoção após a carência e a pausa de todos os LBs.</label>',"Agendar exclusão em lote","danger")+'</details>')
             fields=aidfield+'<div class="grid">'+input_field("minutes","Rotação (0 ou 5–60 min)","number",30,"required min=0 max=60")+input_field("quantity","Subdomínios por domínio/LB","number",2,"required min=1 max=20")+input_field("grace","Carência (min)","number",30,"required min=30 max=1440")+'</div>'
             out.append('<details><summary>Configurar todos os LBs</summary>'+form(token,"configure_all",fields,"Aplicar a todos")+ '</details>')
         out.append('<div class="scroll"><table><thead><tr><th>LB</th><th>Domínios</th><th>Ativos / desejados</th><th>Rotação</th><th>Próxima</th><th>Ações</th></tr></thead><tbody>')
@@ -205,23 +317,65 @@ def dashboard(c,session,msg=""):
             domains=', '.join(zone_names.get(z,z) for z in sels) if sels else "Todos do token"
             out.append(f'<tr><td><b>{esc(lb["name"])}</b> <small>#{sid}</small><br><span class="mono">{esc(lb["ip"])}</span>'+(' <span class="warn">Indisponível</span>' if not lb["available"] else '')+'</td>')
             out.append(f'<td>{esc(domains)}</td><td>{active} / {desired}</td><td>{str(lb["minutes"])+" min" if lb["minutes"] else "Pausada"}</td><td>{stamp(lb["due"]) if lb["minutes"] else "—"}</td><td>')
-            if lb["minutes"] and lb["available"]: out.append(form(token,"force",aidfield+hidden("sid",sid),"Enfileirar","inline"))
-            out.append('</td></tr><tr><td colspan="6"><details><summary>Configurar LB '+str(sid)+'</summary>')
+            manual=c.execute("SELECT 1 FROM manual_requests WHERE account=? AND sid=?",(aid,sid)).fetchone()
+            building=c.execute("SELECT 1 FROM generations WHERE account=? AND sid=? AND state='building'",(aid,sid)).fetchone()
+            if manual or building: out.append('<span class="pill warn">Na fila / preparando</span>')
+            if ready and lb["available"]:
+                out.append(form(token,"force",aidfield+hidden("sid",sid),"Rotacionar DNS" if active else "Criar DNS","inline"))
+            if active and not building:
+                out.append('<details><summary>Excluir DNS</summary>'+form(token,"retire",aidfield+hidden("sid",sid)+'<label><input type="checkbox" name="confirm" value="yes" required>Excluir após carência e pausar LB</label>',"Confirmar exclusão","danger")+'</details>')
+            if lb["error"]: out.append('<p class="error">'+esc(lb["error"])+'</p>')
+            out.append('</td></tr><tr><td colspan="6"><details><summary>Configurar LB '+str(sid)+' · ver DNS do XUIOne</summary>')
             fields=aidfield+hidden("sid",sid)+'<div class="grid">'+input_field("minutes","Rotação (0 ou 5–60 min)","number",lb["minutes"],"required min=0 max=60")+input_field("quantity","Subdomínios por domínio","number",lb["quantity"],"required min=1 max=20")+input_field("grace","Carência (min)","number",lb["grace"],"required min=30 max=1440")+'</div><p>Selecione os domínios deste LB. Sem seleção: todos os domínios ativos do token.</p>'
             for z in zones:
                 check="checked" if z["id"] in sels else ""
                 fields+=f'<label class="zone"><input type="checkbox" name="zone" value="{esc(z["id"])}" {check}>{esc(z["name"])}{"" if z["available"] else " (indisponível)"}</label>'
             out.append(form(token,"save_lb",fields,"Salvar LB"))
+            inv=c.execute("SELECT * FROM lb_inventory WHERE account=? AND sid=?",(aid,sid)).fetchone()
+            if inv:
+                out.append(f'<h3>Domínios lidos do XUIOne ({stamp(inv["checked_at"])})</h3><p class="mono">'+esc(", ".join(json.loads(inv["domains"])) or "Nenhum domínio cadastrado")+'</p><small>Inclui domínios externos, que o Lite não excluirá.</small>')
             if lb["error"]: out.append('<p class="error">'+esc(lb["error"])+'</p>')
             out.append('</details></td></tr>')
         out.append('</tbody></table></div></section>')
-    out.append('<section class="panel"><h2>Registros gerenciados</h2><p>Últimos 200 DNS ativos, em preparação ou carência. Horário UTC.</p><div class="scroll"><table><thead><tr><th>DNS</th><th>LB</th><th>Estado</th><th>Publicação</th><th>Excluir após</th></tr></thead><tbody>')
-    for r in c.execute("""SELECT r.*,g.account,g.sid,g.state,g.published,g.retire_at FROM records r JOIN generations g ON g.id=r.generation
-        WHERE g.state!='deleted' ORDER BY g.id DESC,r.id DESC LIMIT 200"""):
-        status={"building":"Em criação","active":"Ativo","grace":"Carência"}[r["state"]]
-        if r["gone"]: status="DNS removido / XUI pendente"
-        out.append(f'<tr><td class="mono">{esc(r["name"])}</td><td>{r["account"]}/{r["sid"]}</td><td>{status}</td><td>{stamp(r["published"])}</td><td>{stamp(r["retire_at"])}</td></tr>')
-    out.append('</tbody></table></div></section><section class="panel"><h2>Atividade recente</h2><div class="scroll"><table><thead><tr><th>Data</th><th>Integração</th><th>Evento</th></tr></thead><tbody>')
+    status_filter=val(query,"state","all")
+    if status_filter not in ("all","active","building","grace","deleted"): status_filter="all"
+    aid_filter=val(query,"a","")
+    sid_filter=val(query,"lb","")
+    if not aid_filter.isdigit() or len(aid_filter)>10: aid_filter=""
+    if not sid_filter.isdigit() or len(sid_filter)>10: sid_filter=""
+    try: page=max(1,min(100000,int(val(query,"page","1"))))
+    except ValueError: page=1
+    conditions=[];params=[]
+    if status_filter=="all": conditions.append("g.state!='deleted'")
+    else: conditions.append("g.state=?");params.append(status_filter)
+    if aid_filter: conditions.append("g.account=?");params.append(int(aid_filter))
+    if sid_filter: conditions.append("g.sid=?");params.append(int(sid_filter))
+    where=" WHERE "+" AND ".join(conditions)
+    total=c.execute("SELECT COUNT(*) FROM records r JOIN generations g ON g.id=r.generation"+where,params).fetchone()[0]
+    pages=max(1,(total+99)//100)
+    page=min(page,pages)
+    out.append('<section class="panel" id="records"><h2>Registros gerenciados</h2><form method="get" action="/#records"><div class="grid"><label>Estado<select name="state">')
+    for k,l in (("all","Todos não excluídos"),("active","Ativos"),("building","Em preparação"),("grace","Carência"),("deleted","Excluídos")):
+        out.append(f'<option value="{k}"'+(' selected' if k==status_filter else '')+f'>{l}</option>')
+    out.append('</select></label><label>Integração<select name="a"><option value="">Todas</option>')
+    for a in accounts:
+        out.append(f'<option value="{a["id"]}"'+(' selected' if str(a["id"])==aid_filter else '')+'>'+esc(a["name"])+'</option>')
+    out.append('</select></label>'+input_field("lb","ID do LB (opcional)","number",sid_filter,"min=1")+'</div><button>Filtrar DNS</button></form>')
+    out.append(f'<p>{total} registros · página {page} de {pages} · horário UTC.</p><div class="scroll"><table><thead><tr><th>DNS</th><th>LB</th><th>Estado</th><th>Publicação</th><th>Excluir após</th></tr></thead><tbody>')
+    for r in c.execute("""SELECT r.*,g.account,g.sid,g.state,g.published,g.retire_at,a.name AS account_name,l.name AS lb_name
+        FROM records r JOIN generations g ON g.id=r.generation JOIN accounts a ON a.id=g.account
+        JOIN lbs l ON l.account=g.account AND l.sid=g.sid"""+where+" ORDER BY g.id DESC,r.id DESC LIMIT 100 OFFSET ?",params+[(page-1)*100]):
+        status={"building":"Em criação","active":"Ativo","grace":"Carência","deleted":"Excluído"}[r["state"]]
+        if r["gone"] and r["state"]!="deleted": status="DNS removido / XUI pendente"
+        out.append(f'<tr><td class="mono">{esc(r["name"])}</td><td>{esc(r["account_name"])} / {esc(r["lb_name"])} #{r["sid"]}</td><td>{status}</td><td>{stamp(r["published"])}</td><td>{stamp(r["retire_at"])}</td></tr>')
+    if not total: out.append('<tr><td colspan="5" class="muted">Nenhum DNS corresponde ao filtro.</td></tr>')
+    out.append('</tbody></table></div><div class="tabs">')
+    for label,target in (("Página anterior",page-1),("Próxima página",page+1)):
+        if 1<=target<=pages:
+            link=urllib.parse.urlencode({"state":status_filter,"a":aid_filter,"lb":sid_filter,"page":target})
+            out.append(f'<a href="/?{esc(link)}#records">{label}</a>')
+    out.append('</div>')
+    out.append('</section><section class="panel"><h2>Atividade recente</h2><div class="scroll"><table><thead><tr><th>Data</th><th>Integração</th><th>Evento</th></tr></thead><tbody>')
     for e in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 50"):
         out.append(f'<tr><td>{stamp(e["at"])}</td><td>{esc(e["account"] or "—")}</td><td>{esc(e["message"])}</td></tr>')
     out.append('</tbody></table></div></section></main>')
@@ -267,7 +421,9 @@ def application(env,start):
             return response(start,"503 Service Unavailable","Configure o administrador com manage.py password.")
         method=env.get("REQUEST_METHOD")
         if method=="GET":
-            return response(start,"200 OK",dashboard(c,session) if session else login_page(c,env))
+            try: query=urllib.parse.parse_qs(env.get("QUERY_STRING",""),max_num_fields=30)
+            except ValueError: query={}
+            return response(start,"200 OK",dashboard(c,session,query=query) if session else login_page(c,env))
         if method!="POST": return response(start,"405 Method Not Allowed","Método inválido")
         try: length=int(env.get("CONTENT_LENGTH") or 0)
         except ValueError: return response(start,"400 Bad Request","Requisição inválida")
@@ -296,10 +452,13 @@ def application(env,start):
             return response(start,"403 Forbidden","Sessão ou CSRF inválido")
         if action=="logout": return response(start,"303 See Other","",[("Location","/"),cookie("",0,secure)])
         try:
-            with core.lock():
+            if action in ("add_account","sync","test_cf","test_xui","force","all","create_missing"):
                 msg=post(c,f)
+            else:
+                with core.lock():
+                    msg=post(c,f)
         except BlockingIOError:
             msg="Worker processando. Aguarde este ciclo e tente novamente."
         except (ValueError,core.sqlite3.IntegrityError) as exc:
-            msg=str(exc) if isinstance(exc,ValueError) else "Configuração duplicada ou inválida."
+            msg=str(exc) if isinstance(exc,ValueError) else "Configuração duplicada ou inválida. Confira o nome e o banco XUI; uma integração por banco."
         return response(start,"200 OK",dashboard(c,session,msg))
