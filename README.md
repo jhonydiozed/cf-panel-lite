@@ -1,4 +1,4 @@
-# CF Panel Lite 0.1.0
+# CF Panel Lite 0.1.1
 
 Painel leve e independente para gerenciar DNS de load balancers autorizados no Cloudflare e XUIOne. **Não importa nem substitui automaticamente o CF Panel anterior.**
 
@@ -18,7 +18,7 @@ Painel leve e independente para gerenciar DNS de load balancers autorizados no C
 
 ## Instalação — Ubuntu 22.04 ou 24.04
 
-A instalação é isolada de propósito: código em `/opt/cf-panel-lite`, estado e chave em `/var/lib/cf-panel-lite`, serviços `cf-panel-lite-*` e HTTP privado em `127.0.0.1:8095`. Não instala nem reconfigura Nginx, PHP ou MariaDB local. Requer systemd e acesso de rede aos serviços remotos.
+A instalação é isolada de propósito: código em `/opt/cf-panel-lite`, estado e chave em `/var/lib/cf-panel-lite`, serviços `cf-panel-lite-*` e HTTP privado em `127.0.0.1:9000` por padrão nas novas instalações. Não instala nem reconfigura Nginx, PHP ou MariaDB local. Requer systemd e acesso de rede aos serviços remotos.
 
 O repositório é privado. Configure previamente acesso GitHub por SSH (deploy key somente leitura, ou chave do seu usuário autorizado). Não coloque tokens em URLs ou scripts.
 
@@ -35,10 +35,24 @@ O instalador usa pacotes oficiais do Ubuntu (Python 3, PyMySQL, cryptography e G
 Para abrir de seu computador, execute:
 
 ```bash
-ssh -N -L 8095:127.0.0.1:8095 root@IP_DA_VPS
+ssh -N -L 9000:127.0.0.1:9000 root@IP_DA_VPS
 ```
 
-Acesse **http://127.0.0.1:8095** enquanto o túnel estiver aberto. O servidor web não é exposto diretamente à internet. Para um domínio próprio, utilize um proxy reverso HTTPS de sua preferência, apontando para `http://127.0.0.1:8095`, e defina `CF_LITE_SECURE_COOKIE=1` em `/etc/cf-panel-lite.env` (reinicie somente `cf-panel-lite-web.service`). Não exponha HTTP sem TLS publicamente.
+Acesse **http://127.0.0.1:9000** enquanto o túnel estiver aberto. O servidor web não é exposto diretamente à internet. Para um domínio próprio, utilize um proxy reverso HTTPS de sua preferência, apontando para `http://127.0.0.1:9000`, e defina `CF_LITE_SECURE_COOKIE=1` em `/etc/cf-panel-lite.env` (reinicie somente `cf-panel-lite-web.service`). Não exponha HTTP sem TLS publicamente.
+
+### Acesso direto IP:9000 (sem usar o proxy existente)
+
+Se deseja acesso por HTTP em uma rede confiável/VPN, substitua o último comando de instalação por:
+
+```bash
+bash install.sh --direct
+```
+
+O instalador solicita o IP de origem do **cliente**, não o IP da VPS, ou CIDR da rede autorizada. Alternativamente: `bash install.sh --direct --allow-from IP_DO_CLIENTE`. O endereço HTTP será `http://IP_DA_VPS:9000`. A lista de IPs é validada pela aplicação usando a conexão real, não cabeçalhos de proxy. Não substitui TLS nem regras de firewall. HTTP direto não deve ser utilizado em redes públicas ou não confiáveis, pois não criptografa as credenciais.
+
+A porta pode ser alterada com `--port 9001`, por exemplo. As portas 80, 443 e 8080 são proibidas pelo instalador; qualquer porta ocupada é recusada antes de instalar pacotes. O instalador não modifica Nginx, PHP, MariaDB, UFW ou iptables. Se o firewall existente bloquear a porta, permita somente o IP/rede autorizados conforme sua política atual.
+
+A configuração permanece em `/etc/cf-panel-lite.env`; o update não sobrescreve esse arquivo. Instalações anteriores sem configuração de bind explícita continuam em 127.0.0.1:8095 e não mudam de porta ao atualizar.
 
 ## Configuração e primeiro teste
 

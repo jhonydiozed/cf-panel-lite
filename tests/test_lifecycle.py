@@ -200,6 +200,22 @@ class TestLifecycle(unittest.TestCase):
         self.assertIn(r["remote_id"],self.cf.data[r["zone"]])
         self.assertEqual(self.counts("active"),10)
 
+    def test_direct_access_allowlist(self):
+        with patch.dict("os.environ",{"CF_LITE_ALLOWED_CLIENTS":"192.0.2.10/32,198.51.100.0/24"}):
+            self.assertTrue(web.client_allowed({"REMOTE_ADDR":"192.0.2.10"}))
+            self.assertTrue(web.client_allowed({"REMOTE_ADDR":"198.51.100.42"}))
+            self.assertFalse(web.client_allowed({"REMOTE_ADDR":"203.0.113.42","HTTP_X_FORWARDED_FOR":"192.0.2.10"}))
+            self.assertFalse(web.client_allowed({}))
+            started=[]
+            result=web.application({"REMOTE_ADDR":"203.0.113.42","HTTP_X_FORWARDED_FOR":"192.0.2.10"},
+                                   lambda status,headers:started.append(status))
+            self.assertEqual(started,["403 Forbidden"])
+            self.assertIn("IP não autorizado",b"".join(result).decode())
+        with patch.dict("os.environ",{"CF_LITE_ALLOWED_CLIENTS":"0.0.0.0/0"}):
+            self.assertFalse(web.client_allowed({"REMOTE_ADDR":"192.0.2.10"}))
+        with patch.dict("os.environ",{"CF_LITE_BIND":"0.0.0.0:9000","CF_LITE_ALLOWED_CLIENTS":""}):
+            self.assertFalse(web.client_allowed({"REMOTE_ADDR":"192.0.2.10"}))
+
     def test_web_login_csrf_and_settings(self):
         self.lb(2,minutes=0)
         web.set_password(self.c,"long-test-password-123")

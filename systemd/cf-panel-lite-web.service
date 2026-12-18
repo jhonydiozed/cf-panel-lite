@@ -9,8 +9,9 @@ Group=cfpanellite
 WorkingDirectory=/opt/cf-panel-lite
 Environment=CF_LITE_DATA=/var/lib/cf-panel-lite
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=CF_LITE_BIND=127.0.0.1:8095
 EnvironmentFile=-/etc/cf-panel-lite.env
-ExecStart=/usr/bin/gunicorn --workers 2 --threads 2 --bind 127.0.0.1:8095 --timeout 60 web:application
+ExecStart=/usr/bin/gunicorn --workers 2 --threads 2 --bind ${CF_LITE_BIND} --timeout 60 web:application
 Restart=on-failure
 UMask=0077
 NoNewPrivileges=true

@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import html
 import json
 import os
@@ -236,7 +237,25 @@ def response(start,status,body,headers=()):
 def cookie(value,age,secure=False):
     return ("Set-Cookie",f"cf_lite_session={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}"+("; Secure" if secure else ""))
 
+def client_allowed(env):
+    """Only trust the actual socket peer, never client-supplied proxy headers."""
+    setting=os.environ.get("CF_LITE_ALLOWED_CLIENTS","").strip()
+    if not setting:
+        # Fail closed if a non-loopback bind is manually configured without a list.
+        bind=os.environ.get("CF_LITE_BIND","127.0.0.1:8095")
+        return bind.startswith("127.0.0.1:")
+    try:
+        remote=ipaddress.ip_address(env.get("REMOTE_ADDR",""))
+        networks=[ipaddress.ip_network(x.strip(),strict=False) for x in setting.split(",")]
+        if not networks or any(x.prefixlen==0 for x in networks):
+            return False
+        return any(remote.version==n.version and remote in n for n in networks)
+    except ValueError:
+        return False
+
 def application(env,start):
+    if not client_allowed(env):
+        return response(start,"403 Forbidden","IP não autorizado.")
     if env.get("PATH_INFO")!="/": return response(start,"404 Not Found","Not found")
     secure=os.environ.get("CF_LITE_SECURE_COOKIE")=="1"
     with contextlib.closing(core.db()) as c:
