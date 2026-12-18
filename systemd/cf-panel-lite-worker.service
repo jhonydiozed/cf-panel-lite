@@ -1,0 +1,24 @@
+[Unit]
+Description=CF Panel Lite DNS reconciliation
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=cfpanellite
+Group=cfpanellite
+WorkingDirectory=/opt/cf-panel-lite
+Environment=CF_LITE_DATA=/var/lib/cf-panel-lite
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/cf-panel-lite/manage.py worker
+TimeoutStartSec=15min
+UMask=0077
+Nice=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/cf-panel-lite
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

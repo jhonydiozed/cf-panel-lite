@@ -1,0 +1,26 @@
+[Unit]
+Description=CF Panel Lite web
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=cfpanellite
+Group=cfpanellite
+WorkingDirectory=/opt/cf-panel-lite
+Environment=CF_LITE_DATA=/var/lib/cf-panel-lite
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/cf-panel-lite.env
+ExecStart=/usr/bin/gunicorn --workers 2 --threads 2 --bind 127.0.0.1:8095 --timeout 60 web:application
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/cf-panel-lite
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+[Install]
+WantedBy=multi-user.target

@@ -1,1 +1,121 @@
-# cf-panel-lite
+# CF Panel Lite 0.1.0
+
+Painel leve e independente para gerenciar DNS de load balancers autorizados no Cloudflare e XUIOne. **Não importa nem substitui automaticamente o CF Panel anterior.**
+
+## Funcionalidades
+
+- Cadastro de integrações Cloudflare + XUIOne, token e senha criptografados no banco local.
+- Sincronização de zonas ativas acessíveis ao token e LBs da tabela `servers` do XUIOne, excluindo o Main protegido.
+- Rotação por LB entre 5 e 60 minutos (padrão sugerido de 30); **0 pausa novas criações e rotações**, mas mantém a limpeza das filas já vencidas.
+- Quantidade de subdomínios por domínio por LB (1–20, padrão 2). Sem seleção: todas as zonas ativas sincronizadas do token. Seleção específica: somente essas zonas. Uma zona selecionada indisponível bloqueia a próxima criação daquele LB até revisão, sem apagar a geração ativa.
+- Configuração em massa e criação/rotação manual de todos os LBs habilitados; configuração individual continua disponível.
+- Grupos de até 100 operações por zona usando o endpoint oficial `/dns_records/batch`; criação e exclusão em requisições separadas.
+- Banco persistente local SQLite com uma geração ativa e no máximo uma em preparação por LB. Após gravação dos novos DNS no XUIOne, a geração anterior entra em carência de no mínimo 30 minutos; não é rotacionada novamente.
+- Exclusão em lote apenas de DNS criados e identificados pelo Lite (ID, nome, conteúdo e marcador de propriedade); confirmação por inventário completo para registros que já não existem. Depois, remove os nomes exatos do XUIOne de forma idempotente, preservando domínios alheios.
+- Se uma resposta da API se perder, os nomes e identificadores de propriedade já estarão registrados localmente. O worker reconcilia antes de repetir o lote.
+- Limite conservador de 750 requisições HTTP em janela móvel de 300 segundos para esta instalação, leitura de cabeçalhos de limitação e espera integral de `Retry-After` (com margem). Operações pendentes são retomadas sem contabilizar 429 como exclusão ou criação realizada.
+- Dashboard com DNS ativos gerenciados, em criação, em carência e exclusões vencidas. Eventos e histórico de gerações excluídas são mantidos por sete dias.
+
+## Instalação — Ubuntu 22.04 ou 24.04
+
+A instalação é isolada de propósito: código em `/opt/cf-panel-lite`, estado e chave em `/var/lib/cf-panel-lite`, serviços `cf-panel-lite-*` e HTTP privado em `127.0.0.1:8095`. Não instala nem reconfigura Nginx, PHP ou MariaDB local. Requer systemd e acesso de rede aos serviços remotos.
+
+O repositório é privado. Configure previamente acesso GitHub por SSH (deploy key somente leitura, ou chave do seu usuário autorizado). Não coloque tokens em URLs ou scripts.
+
+```bash
+apt-get update
+apt-get install -y git
+git clone git@github.com:jhonydiozed/cf-panel-lite.git /opt/cf-panel-lite
+cd /opt/cf-panel-lite
+bash install.sh
+```
+
+O instalador usa pacotes oficiais do Ubuntu (Python 3, PyMySQL, cryptography e Gunicorn), roda testes locais e solicita a senha de administrador. Use uma senha de pelo menos 12 caracteres.
+
+Para abrir de seu computador, execute:
+
+```bash
+ssh -N -L 8095:127.0.0.1:8095 root@IP_DA_VPS
+```
+
+Acesse **http://127.0.0.1:8095** enquanto o túnel estiver aberto. O servidor web não é exposto diretamente à internet. Para um domínio próprio, utilize um proxy reverso HTTPS de sua preferência, apontando para `http://127.0.0.1:8095`, e defina `CF_LITE_SECURE_COOKIE=1` em `/etc/cf-panel-lite.env` (reinicie somente `cf-panel-lite-web.service`). Não exponha HTTP sem TLS publicamente.
+
+## Configuração e primeiro teste
+
+1. Crie um API token Cloudflare restrito às zonas desejadas, com permissões **Zone / Zone / Read** e **Zone / DNS / Edit**. Não é necessária a Global API Key.
+2. Configure uma integração: nome, token, host/porta do banco do XUIOne, nome do banco, usuário, senha e ID do Main. Use uma rede privada, VPN ou túnel protegido para MySQL; o conector MySQL desta versão não negocia TLS explicitamente. O usuário de banco precisa de SELECT nos campos `servers.id`, `servers.server_name`, `servers.server_ip`, `servers.domain_name` e UPDATE de `servers.domain_name`. Use tabela transacional InnoDB.
+3. Aguarde a sincronização (atualize a página) e selecione o LB de teste. Nenhum LB inicia automaticamente habilitado. Configure 30 min, quantidade 2, carência 30 min e as zonas desejadas.
+4. Aguarde o worker confirmar o novo lote. Confira os nomes no Cloudflare e no XUIOne. Confirme que o Main e os demais domínios permanecem intocados.
+5. Faça um ciclo de rotação do LB de teste para validar a carência e a exclusão. Só depois configure todos os LBs. A ação “Configurar todos os LBs” mantém a seleção individual de zonas, mas aplica quantidade, rotação e carência informadas a todos os LBs disponíveis.
+
+**Importante para migração:** não rode os dois workers gerenciando os mesmos LBs. O Lite não adota nem exclui automaticamente registros criados pelo CF Panel antigo, incluindo suas filas pendentes. Faça a migração separadamente, com backup e inventário; evite deletar DNS de produção às cegas. Use outra VPS ou os mesmos recursos somente após controlar o gerenciamento anterior. Um cadastro por banco XUI é permitido; evite cadastrar o mesmo banco com aliases de host.
+
+### Exemplo: 16 LBs, 5 zonas, 2 DNS por zona
+
+`16 × 5 × 2 = 160 DNS ativos gerenciados`.
+
+Na primeira criação, supondo que a listagem de cada zona caiba em uma página, são 5 chamadas de inventário e 5 chamadas POST em lote, em vez de 160 POST individuais. A sincronização inicial e a limpeza têm chamadas adicionais. O Cloudflare pode contabilizar limites específicos além do número de requisições HTTP; não prometemos que o provedor nunca retornará 429.
+
+Uma rotação cria outra geração de 160 DNS, mantém os anteriores em carência e atualiza a geração ativa. Com rotação de 30 minutos e carência de 30 minutos, o volume típico é 160 ativos + 160 antigos. Em intervalos menores, várias gerações antigas podem coexistir: com 5 minutos e 30 minutos de carência, podem existir até 6 gerações em carência em regime normal, além da ativa e de uma eventual preparação; atrasos de API podem aumentar temporariamente esse número. Os contadores são separados.
+
+A confirmação de criação é feita pela API, **não** é garantia de propagação DNS instantânea. O Lite preserva a geração antiga durante a carência para reduzir interrupções. A quantidade ativa exibida é a quantidade gerenciada pela aplicação, não uma auditoria em tempo real de todos os registros externos.
+
+## Operação
+
+```bash
+systemctl status cf-panel-lite-web.service cf-panel-lite-worker.timer --no-pager
+journalctl -u cf-panel-lite-worker.service -f
+```
+
+Pausar todas as rotações mantendo limpeza: configure o intervalo de todos os LBs como 0 pelo painel (preservando quantidade e carência desejadas). A pausa não interrompe uma chamada remota já iniciada. Se houver uma geração parcialmente criada, ela fica preservada e é retomada quando o LB é habilitado novamente; não se permite alterar quantidade ou seleção enquanto há uma geração em preparação.
+
+Para interromper inclusive a limpeza:
+
+```bash
+systemctl stop cf-panel-lite-worker.timer
+# Aguarde o serviço oneshot terminar normalmente.
+systemctl status cf-panel-lite-worker.service
+```
+
+Para retomar:
+
+```bash
+systemctl start cf-panel-lite-worker.timer
+```
+
+Atualização:
+
+```bash
+cd /opt/cf-panel-lite
+bash update.sh
+```
+
+O update faz fast-forward somente da branch main, testa a versão candidata e aguarda o worker terminar antes do backup e atualização. Backups ficam em `/var/backups/cf-panel-lite/` com permissões restritas. Preserve **state.db + secret.key** juntos; a perda da chave deixa as credenciais criptografadas inutilizáveis. Não substitua o banco de produção com um banco vazio, nem execute outra instalação do Lite com os mesmos LBs simultaneamente.
+
+Redefinir senha local (pausa o worker para evitar conflito de lock):
+
+```bash
+systemctl stop cf-panel-lite-worker.timer
+cd /opt/cf-panel-lite
+runuser -u cfpanellite -- /usr/bin/python3 manage.py password
+systemctl start cf-panel-lite-worker.timer
+```
+
+## Testes
+
+```bash
+python3 -m unittest discover -s tests -v
+bash -n install.sh update.sh
+```
+
+Os testes usam Cloudflare e XUI simulados e verificam lote de 160, domínios específicos, carência, exclusão de DNS ausente, falha/retomada, 429, limite local, proteção de registros alterados e login/CSRF. Esta é a primeira versão: não foi executada com seus tokens, banco XUI de produção ou systemd real. Faça primeiro o teste controlado de um único LB.
+
+Esta versão tem um administrador local, sem os módulos de monitoramento, revenda, multiusuários, notificações e outras funções do painel completo. Não há importação ou adoção automática de DNS antigos, nem edição/exclusão direta de integrações pela interface nesta primeira versão.
+
+## Referências da API
+
+- [Cloudflare Batch DNS Records](https://developers.cloudflare.com/api/dns/records/methods/bulk-apply/)
+- [Batch record changes](https://developers.cloudflare.com/dns/manage-dns-records/how-to/batch-record-changes/)
+- [API rate limits](https://developers.cloudflare.com/fundamentals/api/reference/limits/)
+- [List DNS records](https://developers.cloudflare.com/api/dns/records/methods/list/)
+- [List zones](https://developers.cloudflare.com/api/zones/methods/list/)
