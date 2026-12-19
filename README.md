@@ -1,4 +1,4 @@
-# CF Panel Lite 0.3.0
+# CF Panel Lite 0.3.1
 
 Painel leve e independente para gerenciar DNS de load balancers autorizados no Cloudflare e XUIOne. **Não importa nem substitui automaticamente o CF Panel anterior.**
 
@@ -8,7 +8,7 @@ Painel leve e independente para gerenciar DNS de load balancers autorizados no C
 - Sincronização de zonas ativas acessíveis ao token e LBs da tabela `servers` do XUIOne, excluindo o Main protegido. A lista de zonas é validada na API a cada cinco minutos ou sob demanda pelo botão **Sincronizar domínios agora**. Só zonas com leitura DNS confirmada ficam disponíveis nos seletores. Zonas removidas são retiradas do catálogo operacional; referências históricas são preservadas.
 - Rotação por LB entre 5 e 60 minutos (padrão sugerido de 30); **0 pausa novas criações e rotações**, mas mantém a limpeza das filas já vencidas.
 - Quantidade de subdomínios por domínio por LB (1–20, padrão 2). Sem seleção: todas as zonas ativas sincronizadas do token. Seleção específica: somente essas zonas. Uma zona selecionada indisponível bloqueia a próxima criação daquele LB até revisão, sem apagar a geração ativa.
-- Configuração em massa e criação/rotação manual de todos os LBs habilitados; configuração individual continua disponível.
+- Configuração em massa de LBs marcados ou de todos os disponíveis, além de configuração individual e criação/rotação manual.
 - Grupos de até 100 operações por zona usando o endpoint oficial `/dns_records/batch`; criação e exclusão em requisições separadas.
 - Banco persistente local SQLite com uma geração ativa e no máximo uma em preparação por LB. Após gravação dos novos DNS no XUIOne, a geração anterior entra em carência de no mínimo 30 minutos; não é rotacionada novamente.
 - Exclusão em lote apenas de DNS criados e identificados pelo Lite (ID, nome, conteúdo e marcador de propriedade); confirmação por inventário completo para registros que já não existem. Depois, remove os nomes exatos do XUIOne de forma idempotente, preservando domínios alheios.
@@ -22,11 +22,13 @@ Painel leve e independente para gerenciar DNS de load balancers autorizados no C
 - **Visão geral:** resumo das integrações, worker, DNS ativos, carência, exclusões vencidas e próximos ciclos.
 - **Integrações:** adicionar e editar credenciais, testar Cloudflare e XUIOne separadamente.
 - **Domínios:** visualizar somente as zonas atualmente autorizadas e solicitar nova sincronização.
-- **Load Balancers:** consultar IPs e domínios no XUIOne, selecionar as zonas permitidas por LB.
-- **Rotação automática:** configurar intervalo, quantidade e carência por LB ou em massa; pausar automação sem limpar as filas.
+- **Load Balancers:** consultar IPs e domínios no XUIOne, selecionar as zonas permitidas por LB ou atribuir um conjunto de domínios a vários LBs marcados.
+- **Rotação automática:** configurar intervalo, quantidade e carência por LB, por seleção de LBs ou em massa; pausar automação sem limpar as filas.
 - **Operações CDN:** criar DNS faltantes, rotacionar individualmente ou em lote e agendar exclusões confirmadas.
 - **Registros DNS:** pesquisar subdomínios e filtrar por integração, LB, estado ou exclusões vencidas.
 - **Atividade:** consultar o histórico paginado e pesquisar eventos.
+
+Na aba **Rotação automática**, marque os LBs e preencha apenas os campos desejados; vazio preserva o valor individual. **Pausar selecionados** define rotação 0 somente nas máquinas marcadas. Na aba **Load Balancers**, marque as máquinas e os domínios e clique em **Aplicar domínios aos selecionados**. A atribuição substitui os domínios dessas máquinas, sem mudar tempo, quantidade ou carência. Para receber todos os domínios atuais e futuros, escolha explicitamente **Todos do token**. Não há alteração de LBs desmarcados. A edição em massa é atômica: se algum LB não puder receber a alteração, nenhum dos selecionados é modificado. As alterações respeitam a política de geração e carência já existente.
 
 Os formulários mantêm a página selecionada e redirecionam depois de salvar, evitando reenviar operações ao atualizar o navegador. A alteração dos domínios atribuídos preserva quantidade, intervalo e carência; a alteração da rotação preserva os domínios atribuídos. A atualização de versão mantém as configurações existentes.
 

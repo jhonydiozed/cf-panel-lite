@@ -57,6 +57,41 @@ def form(token,action,inner,button,cls="",url="/"):
 def hidden(k,v):
     return f'<input type="hidden" name="{k}" value="{esc(v)}">'
 
+BULK_JS = """document.querySelectorAll('form[data-bulk]').forEach(function(form) {
+  var boxes = Array.from(form.elements).filter(function(el) { return el.name === 'lb_ids' && el.type === 'checkbox' && !el.disabled; });
+  var count = form.querySelector('[data-count]');
+  var toolbars = Array.from(document.querySelectorAll('[data-bulk-for]')).filter(function(el) { return el.dataset.bulkFor === form.id; });
+  var actions = form.querySelectorAll('[data-requires-selection]');
+  function update() {
+    var n = boxes.filter(function(el) { return el.checked; }).length;
+    var label = n + ' de ' + boxes.length + ' LBs selecionados';
+    if (count) count.textContent = label;
+    toolbars.forEach(function(el) { el.querySelector('[data-count]').textContent = label; });
+    actions.forEach(function(el) { el.disabled = n === 0; });
+  }
+  toolbars.forEach(function(tools) {
+    tools.hidden = false;
+    tools.querySelectorAll('[data-mark]').forEach(function(button) {
+      button.addEventListener('click', function() {
+        boxes.forEach(function(el) { el.checked = button.dataset.mark === 'all'; });
+        update();
+      });
+    });
+  });
+  boxes.forEach(function(el) { el.addEventListener('change', update); });
+  update();
+  var mode = form.querySelector('[name="zone_mode"]');
+  if (mode) {
+    var zones = Array.from(form.elements).filter(function(el) { return el.name === 'zone'; });
+    function zoneMode() {
+      zones.forEach(function(el) { el.disabled = mode.value === 'all'; });
+    }
+    mode.addEventListener('change', zoneMode);
+    zoneMode();
+  }
+});"""
+BULK_SCRIPT_HASH = base64.b64encode(hashlib.sha256(BULK_JS.encode()).digest()).decode()
+
 CSS="""
 :root{color-scheme:dark;--bg:#0b111c;--sidebar:#101826;--panel:#141f30;--sub:#101a29;--line:#28374a;--text:#edf3fa;--muted:#a3b4c8;--accent:#56d6bd;--accent-bg:#193b38;--warn:#f8cb82;--error:#ffa3a9}
 *{box-sizing:border-box}
@@ -89,14 +124,14 @@ button:disabled{opacity:.5;cursor:not-allowed}form{margin:0}form:not(.inline)>bu
 details>summary{cursor:pointer;color:var(--accent);font-weight:650}details[open]>summary{margin-bottom:14px}details{margin:10px 0}.zone{display:flex;align-items:center;gap:4px;border:1px solid var(--line);background:var(--sub);padding:12px;border-radius:7px;overflow-wrap:anywhere;color:var(--text);min-width:0}.zone input{flex:none}
 .msg,.notice{padding:13px 15px;border-radius:8px;margin-bottom:18px;background:#18362e;border:1px solid #2f6453;color:#bceada}.msg.error,.notice.error{background:#38252c;border-color:#70414c;color:#ffc4c7}.notice.warn{background:#332b20;border-color:#625039;color:var(--warn)}.notice a{color:inherit;text-decoration:underline}.empty{padding:28px;text-align:center;color:var(--muted)}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;word-break:break-word;font-size:12px}
 .login{max-width:440px;margin:9vh auto;padding:16px}.login .brand{padding:0;margin-bottom:22px}.login h1{font-size:25px}.login label{margin-bottom:14px}
-.spaced{margin-top:18px}.spacer{height:14px}.stack{display:flex;flex-direction:column;gap:9px}.danger-zone{border-color:#63404a}.pager{border-top:1px solid var(--line);padding-top:12px;margin-top:10px}.text-right{text-align:right}.domain-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;max-height:460px;overflow:auto}
+[hidden]{display:none!important}.bulk-edit{margin-top:18px;border-color:#3a635e}.bulk-edit h3{margin:0 0 10px}.bulk-edit .tabs{margin-top:12px}.bulk-count{font-weight:650;color:var(--accent)}.bulk-tools{margin:0 0 12px}.bulk-edit .btn{min-height:34px}.bulk-select{text-align:center}.bulk-select input{margin:0}.bulk-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}.bulk-actions .secondary{background:#1b2a3c;border-color:#3a4b62;color:var(--text)}.bulk-mode{max-width:420px;margin-bottom:14px}.spaced{margin-top:18px}.spacer{height:14px}.stack{display:flex;flex-direction:column;gap:9px}.danger-zone{border-color:#63404a}.pager{border-top:1px solid var(--line);padding-top:12px;margin-top:10px}.text-right{text-align:right}.domain-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;max-height:460px;overflow:auto}
 @media(min-width:1500px){.shell{grid-template-columns:244px minmax(0,1fr)}}
 @media(max-width:1050px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:1fr}.split{grid-template-columns:1fr}}
 @media(max-width:760px){.shell{display:block}.sidebar{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);padding:14px}.sidebar nav{margin-top:12px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}.nav-heading{grid-column:1/-1;margin:8px 8px 0}.nav-link{padding:7px 9px;font-size:12px}.side-footer{display:none}.topbar{padding:12px 14px}.topbar .breadcrumb{display:none}.topbar .tabs{width:100%;justify-content:space-between}main{padding:20px 14px 32px}.page-head h1{font-size:23px}.panel,.stat{padding:15px}.stats{gap:9px}.grid.two{grid-template-columns:1fr}.toolbar label{min-width:125px}.domain-list{grid-template-columns:1fr}.stat strong{font-size:27px}}
 """
 
 def document(content,title="CF Panel Lite"):
-    return '<!doctype html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+esc(title)+'</title><style>'+CSS+'</style></head><body>'+content+'</body></html>'
+    return '<!doctype html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+esc(title)+'</title><style>'+CSS+'</style></head><body>'+content+'<script>'+BULK_JS+'</script></body></html>'
 
 def login_page(c,env,msg=""):
     # Signed pre-login token prevents cross-site login submission.
@@ -195,8 +230,79 @@ def update_lb(c,f,preserve_selection=False):
     c.execute("UPDATE lbs SET minutes=?,quantity=?,grace=?,selected=?,due=?,error='' WHERE account=? AND sid=?",
               (minutes,qty,grace,json.dumps(selected),due,aid,sid))
 
+def selected_lbs(c,f):
+    a=account_id(c,f)
+    aid=a["id"]
+    values=f.get("lb_ids",[])
+    if not values:
+        raise ValueError("Marque pelo menos um LB para editar.")
+    seen=set()
+    result=[]
+    for value in values:
+        sid=number({"sid":[value]},"sid",1,2147483647)
+        if sid in seen: continue
+        seen.add(sid)
+        _,_,lb=ids(c,{"account":[str(aid)],"sid":[str(sid)]})
+        if not lb["available"]:
+            raise ValueError(f'LB {sid} indisponível; sincronize os LBs e tente novamente.')
+        result.append(lb)
+    return aid,result
+
+def bulk_update(c,f,action):
+    with core.transaction(c):
+        aid,lbs=selected_lbs(c,f)
+        zone_mode=val(f,"zone_mode")
+        fields={}
+        if action=="configure_selected":
+            for key,low,high in (("minutes",0,60),("quantity",1,20),("grace",30,1440)):
+                if val(f,key)!="": fields[key]=str(number(f,key,low,high))
+            if not fields:
+                raise ValueError("Preencha pelo menos um campo para alterar; os demais serão mantidos.")
+            if "minutes" in fields and 0<int(fields["minutes"])<5:
+                raise ValueError("Rotação: 0 ou 5–60 minutos.")
+        elif action=="assign_selected_domains":
+            zones=sorted(set(f.get("zone",[])))
+            if zone_mode=="specific":
+                if not zones:
+                    raise ValueError("Marque pelo menos um domínio ou escolha Todos do token.")
+            elif zone_mode=="all":
+                if zones:
+                    raise ValueError("Para usar Todos do token, desmarque os domínios individuais.")
+                zones=[]
+            else:
+                raise ValueError("Escolha o modo de atribuição de domínios.")
+            if not c.execute("SELECT 1 FROM zones WHERE account=? AND available=1",(aid,)).fetchone():
+                raise ValueError("Nenhum domínio disponível; sincronize a Cloudflare antes de editar.")
+        for lb in lbs:
+            sid=lb["sid"]
+            if action=="pause_selected":
+                c.execute("UPDATE lbs SET minutes=0,due=0 WHERE account=? AND sid=?",(aid,sid))
+                continue
+            current={"account":[str(aid)],"sid":[str(sid)],
+                     "minutes":[str(lb["minutes"])],"quantity":[str(lb["quantity"])],
+                     "grace":[str(lb["grace"])],"zone":json.loads(lb["selected"])}
+            if action=="configure_selected":
+                current.update({k:[v] for k,v in fields.items()})
+            else:
+                current["zone"]=zones
+            try:
+                update_lb(c,current,preserve_selection=action=="configure_selected")
+            except ValueError as exc:
+                raise ValueError(f'LB #{sid} ({lb["name"]}): {exc}') from exc
+        n=len(lbs)
+        if action=="pause_selected":
+            message=f"Rotação automática pausada em {n} LB(s) selecionados. A fila de exclusão continua."
+        elif action=="configure_selected":
+            message=f"Configuração aplicada a {n} LB(s) selecionados. Campos vazios e domínios preservados."
+        else:
+            message=f"Domínios atribuídos a {n} LB(s) selecionados. Rotação, quantidade e carência preservadas."
+        core.event(c,aid,message)
+    return message
+
 def post(c,f):
     action=val(f,"action")
+    if action in ("configure_selected","pause_selected","assign_selected_domains"):
+        return bulk_update(c,f,action)
     if action=="add_account":
         account_add(c,f)
         return "Integração salva com sucesso. Os dois testes estão na fila; clique em Atualizar status em alguns segundos."
@@ -293,7 +399,8 @@ PAGES = {
 ACTION_PAGE = {
     "add_account":"connections", "edit_account":"connections", "sync":"connections", "test_cf":"domains", "test_xui":"connections",
     "save_lb":"rotation", "save_domains":"lbs", "save_rotation":"rotation", "configure_all":"rotation",
-    "pause_rotation":"rotation","pause_all":"rotation",
+    "pause_rotation":"rotation","pause_all":"rotation","configure_selected":"rotation","pause_selected":"rotation",
+    "assign_selected_domains":"lbs",
     "force":"operations","all":"operations","create_missing":"operations","retire":"operations","retire_all":"operations",
 }
 
@@ -448,7 +555,7 @@ class PanelUI:
         title,desc=PAGES[self.view]
         alert=f'<div class="msg {"error" if error else ""}" role="status">{esc(msg)}</div>' if msg else ""
         wait=f'<div class="notice warn">Cloudflare em espera por {self.resume}s. A fila foi preservada.</div>' if self.resume else ""
-        return document('<div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="brand-mark">CF</span><span>Panel <span>Lite</span></span></a><nav aria-label="Menu principal">'+''.join(nav)+'</nav><div class="side-footer">CF Panel Lite v0.3.0</div></aside><div class="workspace"><header class="topbar"><div class="breadcrumb">Painel / <b>'+esc(title)+'</b></div><div class="tabs"><a class="btn secondary" href="'+esc(self.url())+'">Atualizar status</a>'+self.action("logout","","Sair","inline secondary")+'</div></header><main><div class="page-head"><h1>'+esc(title)+'</h1><p>'+esc(desc)+'</p></div>'+alert+wait+body+'</main></div></div>',title+' · CF Panel Lite')
+        return document('<div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="brand-mark">CF</span><span>Panel <span>Lite</span></span></a><nav aria-label="Menu principal">'+''.join(nav)+'</nav><div class="side-footer">CF Panel Lite v0.3.1</div></aside><div class="workspace"><header class="topbar"><div class="breadcrumb">Painel / <b>'+esc(title)+'</b></div><div class="tabs"><a class="btn secondary" href="'+esc(self.url())+'">Atualizar status</a>'+self.action("logout","","Sair","inline secondary")+'</div></header><main><div class="page-head"><h1>'+esc(title)+'</h1><p>'+esc(desc)+'</p></div>'+alert+wait+body+'</main></div></div>',title+' · CF Panel Lite')
 
     def overview(self):
         c=self.c
@@ -561,6 +668,45 @@ class PanelUI:
         if lb["error"]: identity+='<div class="notice error">'+esc(lb["error"])+'</div>'
         return identity+'<div class="split">'+self.panel("Domínios atribuídos",setup)+self.panel("Atalhos",'<div class="stack">'+link("rotation","Configurar rotação",a=aid,lb=sid)+link("operations","Operações deste LB",a=aid,lb=sid)+link("records","Consultar registros DNS",a=aid,lb=sid)+'</div>')+'</div>'+self.panel("Domínios cadastrados no XUIOne",inventory)
 
+    def lb_checkbox(self,lb,form_id,main_id):
+        selectable=lb["available"] and lb["sid"]>main_id
+        label=f'Selecionar {lb["name"]} (LB #{lb["sid"]})'
+        return ('<div class="bulk-select"><input type="checkbox" name="lb_ids" value="'+str(lb["sid"])+
+                '" form="'+esc(form_id)+'" aria-label="'+esc(label)+'"'+('' if selectable else ' disabled')+'></div>')
+
+    def bulk_toolbar(self,form_id):
+        return (f'<div class="row bulk-tools" data-bulk-for="{esc(form_id)}" hidden>'+
+                '<div class="tabs"><button type="button" class="btn secondary" data-mark="all">Selecionar todos</button>'+
+                '<button type="button" class="btn secondary" data-mark="none">Limpar seleção</button></div>'+
+                '<span class="bulk-count" data-count aria-live="polite">0 LBs selecionados</span></div>')
+
+    def bulk_form(self,aid,form_id,body,buttons):
+        return (f'<form id="{esc(form_id)}" method="post" action="{esc(self.url())}" data-bulk class="subpanel bulk-edit">'+
+                hidden("account",aid)+hidden("csrf",self.token)+
+                '<div class="row"><h3>Editar LBs selecionados</h3><span class="bulk-count" data-count aria-live="polite">Marque os LBs na tabela</span></div>'+
+                body+'<div class="bulk-actions">'+buttons+'</div></form>')
+
+    def bulk_domains(self,aid,form_id):
+        if not self.ok(aid,"cloudflare") or not self.zone_map[aid]:
+            return '<div class="notice warn">Sincronize os domínios da Cloudflare para liberar a atribuição em massa. '+link("domains","Ver domínios","",a=aid)+'</div>'
+        fields=('<p>Marque os LBs na tabela e escolha os domínios abaixo. A atribuição substitui a seleção atual apenas nas máquinas marcadas. Os DNS existentes continuam até a rotação e carência normais.</p>'+
+                '<label class="bulk-mode">Atribuição de domínios<select name="zone_mode"><option value="specific">Somente os domínios marcados</option><option value="all">Todos do token (inclusive novos)</option></select></label>'+
+                '<div class="domain-list">')
+        for z in self.zone_map[aid]:
+            fields+=f'<label class="zone"><input type="checkbox" name="zone" value="{esc(z["id"])}">{esc(z["name"])}</label>'
+        fields+='</div>'
+        return self.bulk_form(aid,form_id,fields,'<button type="submit" name="action" value="assign_selected_domains" data-requires-selection>Aplicar domínios aos selecionados</button>')
+
+    def bulk_rotation(self,aid,form_id):
+        fields=('<p>Marque os LBs na tabela. Preencha somente os campos que deseja mudar; campos vazios mantêm os valores de cada LB.</p>'+
+                '<div class="grid three">'+
+                input_field("minutes","Intervalo em minutos (0 = pausa)","number","",'min=0 max=60 placeholder="Manter atual"')+
+                input_field("quantity","Subdomínios por domínio / LB","number","",'min=1 max=20 placeholder="Manter atual"')+
+                input_field("grace","Carência em minutos","number","",'min=30 max=1440 placeholder="Manter atual"')+'</div>')
+        buttons=('<button type="submit" name="action" value="configure_selected" data-requires-selection>Aplicar aos selecionados</button>'+
+                 '<button type="submit" name="action" value="pause_selected" class="secondary" formnovalidate data-requires-selection>Pausar selecionados</button>')
+        return self.bulk_form(aid,form_id,fields,buttons)
+
     def lbs(self):
         if not self.accounts: return self.empty_accounts()
         detail=self.find_lb()
@@ -569,13 +715,18 @@ class PanelUI:
         for a in self.scope:
             aid=a["id"]
             rows=[]
+            form_id=f"domains-bulk-{aid}"
+            can_bulk=self.ok(aid,"cloudflare") and bool(self.zone_map[aid]) and any(lb["available"] and lb["sid"]>a["main_id"] for lb in self.lb_map[aid])
             for lb in self.lb_map[aid]:
                 sid=lb["sid"]
                 label,qty,missing=self.domain_state(aid,lb)
                 status=pill("Disponível","success") if lb["available"] else pill("Indisponível","warn")
                 if lb["error"]: status+='<small class="error">'+esc(lb["error"])+'</small>'
-                rows.append((f'<b>{esc(lb["name"])}</b><small>#{sid}</small>',f'<span class="mono">{esc(lb["ip"])}</span>',status,esc(label),f'{self.count(aid,sid,"active")} / {qty if qty is not None else "—"}',link("lbs","Configurar domínios",a=aid,lb=sid)))
-            out.append(self.panel(a["name"],'<p>Main protegido: #'+str(a["main_id"])+'</p>'+table(("LB","IP de origem","Estado","Domínios","DNS ativos / desejados","Ações"),rows,"Nenhum LB sincronizado."),self.action("test_xui","","Sincronizar LBs","inline",aid)))
+                rows.append(((self.lb_checkbox(lb,form_id,a["main_id"]),) if can_bulk else ())+(f'<b>{esc(lb["name"])}</b><small>#{sid}</small>',f'<span class="mono">{esc(lb["ip"])}</span>',status,esc(label),f'{self.count(aid,sid,"active")} / {qty if qty is not None else "—"}',link("lbs","Configurar domínios",a=aid,lb=sid)))
+            headers=(("Marcar",) if can_bulk else ())+("LB","IP de origem","Estado","Domínios","DNS ativos / desejados","Ações")
+            bulk=self.bulk_domains(aid,form_id) if can_bulk else ('<p class="warn">Valide a Cloudflare e sincronize os domínios para editar a seleção em massa.</p>' if self.lb_map[aid] and (not self.ok(aid,"cloudflare") or not self.zone_map[aid]) else "")
+            toolbar=self.bulk_toolbar(form_id) if can_bulk else ""
+            out.append(self.panel(a["name"],'<p>Main protegido: #'+str(a["main_id"])+'</p>'+toolbar+table(headers,rows,"Nenhum LB sincronizado.")+bulk,self.action("test_xui","","Sincronizar LBs","inline",aid)))
         return ''.join(out)
 
     def rotation(self):
@@ -591,6 +742,8 @@ class PanelUI:
             aid=a["id"]
             rows=[]
             lbs=self.lb_map[aid]
+            form_id=f"rotation-bulk-{aid}"
+            can_bulk=any(lb["available"] and lb["sid"]>a["main_id"] for lb in lbs)
             for lb in lbs:
                 sid=lb["sid"]
                 label,qty,_=self.domain_state(aid,lb)
@@ -599,10 +752,13 @@ class PanelUI:
                 actions=link("rotation","Configurar",a=aid,lb=sid)
                 if lb["minutes"]:
                     actions+=self.action("pause_rotation","","Pausar","inline secondary",aid,sid)
-                rows.append((f'<b>{esc(lb["name"])}</b><small>#{sid}</small>',status,str(lb["quantity"]),f'{lb["grace"]} min',str(qty) if qty is not None else "—",next_due,'<div class="tabs">'+actions+'</div>'))
+                rows.append(((self.lb_checkbox(lb,form_id,a["main_id"]),) if can_bulk else ())+(f'<b>{esc(lb["name"])}</b><small>#{sid}</small>',status,str(lb["quantity"]),f'{lb["grace"]} min',str(qty) if qty is not None else "—",next_due,'<div class="tabs">'+actions+'</div>'))
             fields='<p>Aplica intervalo, quantidade e carência a todos os LBs disponíveis, mantendo os domínios selecionados individualmente.</p>'+rotation_fields(30,2,30)
             bulk='<details><summary>Configurar todos os LBs</summary>'+self.action("configure_all",fields,"Aplicar a todos",aid=aid)+'</details>' if lbs else ""
-            out.append(self.panel(a["name"],table(("LB","Rotação","Por domínio","Carência","DNS desejados","Próxima rotação","Ações"),rows,"Nenhum LB sincronizado.")+bulk,self.action("pause_all","","Pausar todas","inline secondary",aid) if lbs else ""))
+            headers=(("Marcar",) if can_bulk else ())+("LB","Rotação","Por domínio","Carência","DNS desejados","Próxima rotação","Ações")
+            selected_bulk=self.bulk_rotation(aid,form_id) if can_bulk else ""
+            toolbar=self.bulk_toolbar(form_id) if can_bulk else ""
+            out.append(self.panel(a["name"],toolbar+table(headers,rows,"Nenhum LB sincronizado.")+selected_bulk+bulk,self.action("pause_all","","Pausar todas","inline secondary",aid) if lbs else ""))
         return ''.join(out)
 
     def operations(self):
@@ -717,7 +873,7 @@ def response(start,status,body,headers=()):
     content=body.encode()
     start(status,[("Content-Type","text/html; charset=utf-8"),("Content-Length",str(len(content))),
         ("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),
-        ("Referrer-Policy","no-referrer"),("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")]+list(headers))
+        ("Referrer-Policy","no-referrer"),("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-"+BULK_SCRIPT_HASH+"'; form-action 'self'; frame-ancestors 'none'")]+list(headers))
     return [content]
 
 def cookie(value,age,secure=False):

@@ -454,6 +454,139 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(self.c.execute("SELECT minutes FROM lbs WHERE sid=2").fetchone()[0],0)
         self.assertEqual(self.remote_count(),0)
 
+    def test_bulk_rotation_only_selected_and_blank_fields_preserved(self):
+        for sid in (2,3,4):
+            self.lb(sid,minutes=30,quantity=sid,selected=[self.cf.zone_list[sid-2]["id"]])
+        self.c.execute("UPDATE lbs SET grace=45,due=12345 WHERE sid=4")
+        before={r["sid"]:dict(r) for r in self.c.execute("SELECT * FROM lbs")}
+        resp=web.post(self.c,{"action":["configure_selected"],"account":["1"],"lb_ids":["2","4","2"],
+                              "minutes":["15"],"quantity":[""],"grace":[""]})
+        self.assertIn("2 LB(s)",resp)
+        after={r["sid"]:dict(r) for r in self.c.execute("SELECT * FROM lbs")}
+        self.assertEqual(after[3],before[3])
+        for sid in (2,4):
+            self.assertEqual(after[sid]["minutes"],15)
+            for k in ("quantity","grace","selected"):
+                self.assertEqual(after[sid][k],before[sid][k])
+        web.post(self.c,{"action":["pause_selected"],"account":["1"],"lb_ids":["4"]})
+        self.assertEqual([(r["sid"],r["minutes"]) for r in self.c.execute("SELECT * FROM lbs ORDER BY sid")],
+                         [(2,15),(3,30),(4,0)])
+        self.assertEqual(self.remote_count(),0)
+
+    def test_bulk_assign_domains_only_selected(self):
+        for sid in (2,3,4):
+            self.lb(sid,minutes=15,quantity=sid,selected=[self.cf.zone_list[sid-2]["id"]])
+        before={r["sid"]:dict(r) for r in self.c.execute("SELECT * FROM lbs")}
+        zones=[self.cf.zone_list[3]["id"],self.cf.zone_list[4]["id"]]
+        web.post(self.c,{"action":["assign_selected_domains"],"account":["1"],"lb_ids":["2","4"],
+                         "zone_mode":["specific"],"zone":zones})
+        after={r["sid"]:dict(r) for r in self.c.execute("SELECT * FROM lbs")}
+        self.assertEqual(after[3],before[3])
+        for sid in (2,4):
+            self.assertEqual(json.loads(after[sid]["selected"]),zones)
+            for k in ("minutes","quantity","grace"):
+                self.assertEqual(after[sid][k],before[sid][k])
+        web.post(self.c,{"action":["assign_selected_domains"],"account":["1"],"lb_ids":["2"],"zone_mode":["all"]})
+        self.assertEqual(self.c.execute("SELECT selected FROM lbs WHERE sid=2").fetchone()[0],"[]")
+        self.assertEqual(json.loads(self.c.execute("SELECT selected FROM lbs WHERE sid=4").fetchone()[0]),zones)
+
+    def test_bulk_selection_rejects_empty_forged_and_inaccessible_values(self):
+        self.lb(2)
+        self.lb(3)
+        self.c.execute("UPDATE lbs SET available=0 WHERE sid=3")
+        before=[dict(r) for r in self.c.execute("SELECT * FROM lbs")]
+        base={"action":["configure_selected"],"account":["1"],"minutes":["20"]}
+        for selected in ([],["2","999"],["1"],["2","3"],["-1"]):
+            with self.subTest(selected=selected),self.assertRaises(ValueError):
+                web.post(self.c,dict(base,lb_ids=selected))
+        with self.assertRaises(ValueError):
+            web.post(self.c,dict(base,lb_ids=["2"],minutes=[""]))
+        domains={"action":["assign_selected_domains"],"account":["1"],"lb_ids":["2"],"zone_mode":["specific"]}
+        for zones in ([],["not-existing"],[self.cf.zone_list[0]["id"],"not-existing"]):
+            with self.assertRaises(ValueError):
+                web.post(self.c,dict(domains,zone=zones))
+        with self.assertRaises(ValueError):
+            web.post(self.c,dict(domains,zone_mode=["all"],zone=[self.cf.zone_list[0]["id"]]))
+        self.assertEqual([dict(r) for r in self.c.execute("SELECT * FROM lbs")],before)
+
+    def test_bulk_changes_rollback_if_one_lb_has_building_generation(self):
+        self.lb(2,minutes=0)
+        self.lb(3,minutes=0)
+        lb=self.c.execute("SELECT * FROM lbs WHERE sid=3").fetchone()
+        core.plan(self.c,lb)
+        before=[dict(r) for r in self.c.execute("SELECT * FROM lbs")]
+        with self.assertRaisesRegex(ValueError,"LB #3"):
+            web.post(self.c,{"action":["configure_selected"],"account":["1"],"lb_ids":["2","3"],"quantity":["5"]})
+        self.assertEqual([dict(r) for r in self.c.execute("SELECT * FROM lbs")],before)
+        with self.assertRaisesRegex(ValueError,"LB #3"):
+            web.post(self.c,{"action":["assign_selected_domains"],"account":["1"],"lb_ids":["2","3"],
+                             "zone_mode":["specific"],"zone":[self.cf.zone_list[0]["id"]]})
+        self.assertEqual([dict(r) for r in self.c.execute("SELECT * FROM lbs")],before)
+        self.assertEqual(self.remote_count(),0)
+
+    def test_bulk_post_scoped_to_account_and_redirects(self):
+        from urllib.parse import urlencode
+        self.lb(2)
+        self.c.execute("""INSERT INTO accounts(name,token,host,port,dbname,dbuser,dbpass,main_id,sync)
+                          VALUES(?,?,?,?,?,?,?,?,0)""",("second",core.encrypt("token2"),"host2",3306,"xui","user",core.encrypt("secret"),1))
+        self.c.execute("INSERT INTO lbs(account,sid,name,ip,minutes) VALUES(2,2,'Other LB','192.0.2.20',30)")
+        web.set_password(self.c,"long-test-password-123")
+        session=web.ticket(self.c)
+        body=urlencode({"action":"configure_selected","account":"1","lb_ids":["2"],
+                        "minutes":"12","csrf":web.csrf(self.c,session)},doseq=True).encode()
+        started=[]
+        result=web.application({"PATH_INFO":"/","QUERY_STRING":"view=rotation&a=1","REQUEST_METHOD":"POST",
+            "HTTP_COOKIE":"cf_lite_session="+session,"CONTENT_LENGTH":str(len(body)),"wsgi.input":io.BytesIO(body)},
+            lambda status,headers:started.append((status,headers)))
+        self.assertEqual(started[0][0],"303 See Other")
+        self.assertIn(("Location","/?view=rotation&a=1"),started[0][1])
+        self.assertEqual([(r["account"],r["minutes"]) for r in self.c.execute("SELECT account,minutes FROM lbs ORDER BY account")],
+                         [(1,12),(2,30)])
+
+    def test_bulk_forms_link_checkboxes_to_correct_account_and_csp(self):
+        import hashlib
+        import base64
+        from html.parser import HTMLParser
+        self.lb(2)
+        self.lb(3)
+        self.c.execute("UPDATE lbs SET available=0 WHERE sid=3")
+        web.set_password(self.c,"long-test-password-123")
+        session=web.ticket(self.c)
+        class Controls(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.forms=set()
+                self.boxes=[]
+                self.actions=set()
+                self.scripts=[]
+                self.inscript=False
+            def handle_starttag(self,tag,attrs):
+                attr=dict(attrs)
+                if tag=="form" and attr.get("id"): self.forms.add(attr["id"])
+                if tag=="input" and attr.get("name")=="lb_ids": self.boxes.append(attr)
+                if tag=="button" and attr.get("name")=="action": self.actions.add(attr["value"])
+                if tag=="script": self.inscript=True
+            def handle_endtag(self,tag):
+                if tag=="script": self.inscript=False
+            def handle_data(self,data):
+                if self.inscript: self.scripts.append(data)
+        for view,prefix,actions in (("rotation","rotation",{"configure_selected","pause_selected"}),
+                                    ("lbs","domains",{"assign_selected_domains"})):
+            started=[]
+            html=b"".join(web.application({"PATH_INFO":"/","QUERY_STRING":f"view={view}&a=1","REQUEST_METHOD":"GET",
+                "HTTP_COOKIE":"cf_lite_session="+session},lambda status,headers:started.append((status,headers)))).decode()
+            parser=Controls();parser.feed(html)
+            self.assertEqual(started[0][0],"200 OK")
+            form=f"{prefix}-bulk-1"
+            self.assertIn(form,parser.forms)
+            self.assertEqual([box["form"] for box in parser.boxes],[form,form])
+            self.assertNotIn("disabled",parser.boxes[0])
+            self.assertIn("disabled",parser.boxes[1])
+            self.assertEqual(parser.actions,actions)
+            csp=dict(started[0][1])["Content-Security-Policy"]
+            script_hash=base64.b64encode(hashlib.sha256("".join(parser.scripts).encode()).digest()).decode()
+            self.assertIn("script-src 'sha256-"+script_hash+"'",csp)
+
     def test_records_search_and_overdue(self):
         self.lb(2,minutes=0)
         web.post(self.c,{"action":["force"],"account":["1"],"sid":["2"]})
