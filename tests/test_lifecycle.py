@@ -268,8 +268,10 @@ class TestLifecycle(unittest.TestCase):
         core.request_check(self.c,1,("cloudflare",))
         self.cycle()
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM zones").fetchone()[0],5)
-        html=web.dashboard(self.c,web.ticket(self.c))
+        html=web.dashboard(self.c,web.ticket(self.c),query={"view":["domains"]})
         self.assertIn("5 domínios disponíveis",html)
+        self.assertNotIn("removed5.example.com",html)
+        html=web.dashboard(self.c,web.ticket(self.c),query={"view":["lbs"],"a":["1"],"lb":["2"]})
         self.assertNotIn("removed5.example.com",html)
         self.assertEqual(html.count('name="zone"'),5)
         self.assertEqual(self.remote_count(),0)
@@ -308,7 +310,7 @@ class TestLifecycle(unittest.TestCase):
         core.request_check(self.c,1,("cloudflare",))
         self.cycle()
         self.assertEqual(self.c.execute("SELECT available FROM zones WHERE id=?",(removed,)).fetchone()[0],0)
-        html=web.dashboard(self.c,web.ticket(self.c))
+        html=web.dashboard(self.c,web.ticket(self.c),query={"view":["lbs"],"a":["1"],"lb":["2"]})
         self.assertNotIn(f'name="zone" value="{removed}"',html)
         self.assertIn("seleção(ões) indisponível",html)
         with self.assertRaises(ValueError): web.post(self.c,{"action":["force"],"account":["1"],"sid":["2"]})
@@ -327,7 +329,7 @@ class TestLifecycle(unittest.TestCase):
         with patch.object(self.cf,"check_dns",side_effect=core.Deferred("wait")):
             self.cycle()
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM zones WHERE available=1").fetchone()[0],5)
-        html=web.dashboard(self.c,web.ticket(self.c))
+        html=web.dashboard(self.c,web.ticket(self.c),query={"view":["domains"]})
         self.assertIn("lista anterior oculta",html)
         self.assertNotIn('name="zone"',html)
         self.assertEqual(self.remote_count(),0)
@@ -412,6 +414,115 @@ class TestLifecycle(unittest.TestCase):
                 "CONTENT_LENGTH":"12","wsgi.input":io.BytesIO(b"action=force")},
                 lambda status,headers:started.append(status))
             self.assertEqual(started,["403 Forbidden"])
+
+    def test_dashboard_navigation_and_separation(self):
+        self.lb(2,minutes=0)
+        self.lb(3,minutes=30)
+        session=web.ticket(self.c)
+        for name,(title,_) in web.PAGES.items():
+            with self.subTest(view=name):
+                text=web.dashboard(self.c,session,query={"view":[name]})
+                self.assertIn("<h1>"+title+"</h1>",text)
+                self.assertIn('aria-current="page"',text)
+                self.assertEqual(text.count('aria-current="page"'),1)
+                self.assertNotIn("testtoken",text)
+                if name!="connections":
+                    self.assertNotIn('name="token"',text)
+                if name!="operations":
+                    self.assertNotIn('value="retire_all"',text)
+        self.assertNotIn('name="zone"',web.dashboard(self.c,session))
+        records=web.dashboard(self.c,session,query={"view":["records"],"q":["<x>"]})
+        self.assertIn("&lt;x&gt;",records)
+        self.assertNotIn("<x>",records)
+        self.assertIn('view=records',records)
+        self.assertIn("DNS",records)
+
+    def test_separate_domain_and_rotation_settings(self):
+        self.lb(2,minutes=30,quantity=2,selected=[self.cf.zone_list[0]["id"]])
+        web.post(self.c,{"action":["save_domains"],"account":["1"],"sid":["2"],
+                         "zone":[self.cf.zone_list[1]["id"]]})
+        row=self.c.execute("SELECT * FROM lbs WHERE sid=2").fetchone()
+        self.assertEqual(row["minutes"],30)
+        self.assertEqual(row["quantity"],2)
+        self.assertEqual(json.loads(row["selected"]),[self.cf.zone_list[1]["id"]])
+        web.post(self.c,{"action":["save_rotation"],"account":["1"],"sid":["2"],
+                         "minutes":["15"],"quantity":["3"],"grace":["45"]})
+        row=self.c.execute("SELECT * FROM lbs WHERE sid=2").fetchone()
+        self.assertEqual((row["minutes"],row["quantity"],row["grace"]),(15,3,45))
+        self.assertEqual(json.loads(row["selected"]),[self.cf.zone_list[1]["id"]])
+        web.post(self.c,{"action":["pause_rotation"],"account":["1"],"sid":["2"]})
+        self.assertEqual(self.c.execute("SELECT minutes FROM lbs WHERE sid=2").fetchone()[0],0)
+        self.assertEqual(self.remote_count(),0)
+
+    def test_records_search_and_overdue(self):
+        self.lb(2,minutes=0)
+        web.post(self.c,{"action":["force"],"account":["1"],"sid":["2"]})
+        self.cycle()
+        name=self.c.execute("SELECT name FROM records LIMIT 1").fetchone()[0]
+        html=web.dashboard(self.c,web.ticket(self.c),query={"view":["records"],"a":["1"],"q":[name]})
+        self.assertIn("1 registros",html)
+        self.assertIn(name,html)
+        overdue=web.dashboard(self.c,web.ticket(self.c),query={"view":["records"],"overdue":["1"]})
+        self.assertIn("0 registros",overdue)
+
+    def test_page_posts_redirect_back_without_replaying_actions(self):
+        from urllib.parse import urlencode,urlsplit
+        from http.cookies import SimpleCookie
+        self.lb(2,minutes=0)
+        web.set_password(self.c,"long-test-password-123")
+        session=web.ticket(self.c)
+        cookie="cf_lite_session="+session
+        def call(url,method="GET",payload=None,cookie_header=cookie):
+            path=urlsplit(url)
+            body=urlencode(payload or {},doseq=True).encode()
+            started=[]
+            result=web.application({"PATH_INFO":path.path,"QUERY_STRING":path.query,"REQUEST_METHOD":method,
+                    "HTTP_COOKIE":cookie_header,"CONTENT_LENGTH":str(len(body)),"wsgi.input":io.BytesIO(body)},
+                    lambda status,headers:started.append((status,headers)))
+            return started[0],b"".join(result).decode()
+        form={"action":"save_domains","account":"1","sid":"2","zone":self.cf.zone_list[0]["id"],
+              "csrf":web.csrf(self.c,session)}
+        route="/?view=lbs&a=1&lb=2"
+        (status,headers),_=call(route,"POST",form)
+        self.assertEqual(status,"303 See Other")
+        location=next(v for k,v in headers if k=="Location")
+        self.assertEqual(location,route)
+        notice=next(v for k,v in headers if k=="Set-Cookie")
+        combined=cookie+"; "+notice.split(";",1)[0]
+        (status,headers),html=call(location,cookie_header=combined)
+        self.assertEqual(status,"200 OK")
+        self.assertIn("Domínios do LB salvos",html)
+        self.assertTrue(any(k=="Set-Cookie" and "Max-Age=0" in v for k,v in headers))
+        self.assertNotIn("Domínios do LB salvos",call(location)[1])
+        self.assertEqual(self.remote_count(),0)
+
+    def test_all_pages_get_authenticated_and_non_nested_forms(self):
+        from html.parser import HTMLParser
+        self.lb(2,minutes=0)
+        self.lb(3,minutes=30)
+        web.set_password(self.c,"long-test-password-123")
+        session=web.ticket(self.c)
+        class Forms(HTMLParser):
+            depth=0
+            invalid=False
+            def handle_starttag(self,tag,attrs):
+                if tag=="form":
+                    self.depth+=1
+                    self.invalid|=self.depth>1
+            def handle_endtag(self,tag):
+                if tag=="form": self.depth-=1
+        for view,(title,_) in web.PAGES.items():
+            for extra in ("","&a=1&lb=2"):
+                started=[]
+                data=b"".join(web.application({"PATH_INFO":"/","QUERY_STRING":"view="+view+extra,"REQUEST_METHOD":"GET",
+                    "HTTP_COOKIE":"cf_lite_session="+session},lambda status,headers:started.append(status))).decode()
+                self.assertEqual(started,["200 OK"])
+                self.assertIn(f"<h1>{title}</h1>",data)
+                self.assertIn(f"<title>{title} · CF Panel Lite</title>",data)
+                parser=Forms()
+                parser.feed(data)
+                self.assertFalse(parser.invalid)
+                self.assertEqual(parser.depth,0)
 
     def test_web_login_csrf_and_settings(self):
         self.lb(2,minutes=0)

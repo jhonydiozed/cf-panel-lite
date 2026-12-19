@@ -1,4 +1,4 @@
-# CF Panel Lite 0.2.1
+# CF Panel Lite 0.3.0
 
 Painel leve e independente para gerenciar DNS de load balancers autorizados no Cloudflare e XUIOne. **Não importa nem substitui automaticamente o CF Panel anterior.**
 
@@ -16,6 +16,19 @@ Painel leve e independente para gerenciar DNS de load balancers autorizados no C
 - Se uma resposta da API se perder, os nomes e identificadores de propriedade já estarão registrados localmente. O worker reconcilia antes de repetir o lote.
 - Limite conservador de 750 requisições HTTP em janela móvel de 300 segundos para esta instalação, leitura de cabeçalhos de limitação e espera integral de `Retry-After` (com margem). Operações pendentes são retomadas sem contabilizar 429 como exclusão ou criação realizada.
 - Dashboard com DNS ativos gerenciados, em criação, em carência e exclusões vencidas. Filtros por integração, LB e estado, com paginação. Eventos e histórico de gerações excluídas são mantidos por sete dias.
+
+## Navegação do painel
+
+- **Visão geral:** resumo das integrações, worker, DNS ativos, carência, exclusões vencidas e próximos ciclos.
+- **Integrações:** adicionar e editar credenciais, testar Cloudflare e XUIOne separadamente.
+- **Domínios:** visualizar somente as zonas atualmente autorizadas e solicitar nova sincronização.
+- **Load Balancers:** consultar IPs e domínios no XUIOne, selecionar as zonas permitidas por LB.
+- **Rotação automática:** configurar intervalo, quantidade e carência por LB ou em massa; pausar automação sem limpar as filas.
+- **Operações CDN:** criar DNS faltantes, rotacionar individualmente ou em lote e agendar exclusões confirmadas.
+- **Registros DNS:** pesquisar subdomínios e filtrar por integração, LB, estado ou exclusões vencidas.
+- **Atividade:** consultar o histórico paginado e pesquisar eventos.
+
+Os formulários mantêm a página selecionada e redirecionam depois de salvar, evitando reenviar operações ao atualizar o navegador. A alteração dos domínios atribuídos preserva quantidade, intervalo e carência; a alteração da rotação preserva os domínios atribuídos. A atualização de versão mantém as configurações existentes.
 
 ## Instalação — Ubuntu 22.04 ou 24.04
 
